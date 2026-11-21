@@ -17,6 +17,8 @@ use std::sync::Arc;
 const WIDTH: usize = 480;
 const HEIGHT: usize = 320;
 const SPI_CLOCK_MHZ: u32 = 40;
+const SPI_WRITE_ROWS: usize = 2;
+pub const SPI_TRANSFER_BUFFER_SIZE: usize = WIDTH * 3 * SPI_WRITE_ROWS;
 const TOUCH_CLOCK_MHZ: u32 = 1;
 const TOUCH_MIN: u16 = 200;
 const TOUCH_MAX: u16 = 3900;
@@ -201,7 +203,9 @@ impl<'d> Lcd<'d> {
         connection: ConnectionStatus,
         time: &str,
         tile_buffer: &mut [Rgb565; RENDER_TILE_PIXELS],
+        transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
     ) -> Result<(), EspError> {
+        let started_at = std::time::Instant::now();
         for row_start in (0..HEIGHT).step_by(RENDER_TILE_HEIGHT as usize) {
             {
                 let mut tile = Rgb565Tile::new(tile_buffer, row_start as u32)
@@ -211,9 +215,13 @@ impl<'d> Lcd<'d> {
                     Err(never) => match never {},
                 }
             }
-            self.write_rgb565_tile(row_start, tile_buffer)?;
+            self.write_rgb565_tile(row_start, tile_buffer, transfer_buffer)?;
         }
 
+        log::info!(
+            "[LCD] full redraw complete elapsed_ms={}",
+            started_at.elapsed().as_millis()
+        );
         Ok(())
     }
 
@@ -284,21 +292,29 @@ impl<'d> Lcd<'d> {
         self.command(0x2C)
     }
 
-    fn write_rgb565_tile(&mut self, y0: usize, pixels: &[Rgb565]) -> Result<(), EspError> {
+    fn write_rgb565_tile(
+        &mut self,
+        y0: usize,
+        pixels: &[Rgb565],
+        transfer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
+    ) -> Result<(), EspError> {
         let y1 = y0 + RENDER_TILE_HEIGHT as usize;
         self.set_window(0, y0 as u16, (WIDTH - 1) as u16, (y1 - 1) as u16)?;
 
-        let mut scanline = [0_u8; WIDTH * 3];
         self.cs.set_low()?;
         let result = (|| {
             self.dc.set_high()?;
-            for row in pixels.chunks_exact(WIDTH) {
-                for (pixel_index, pixel) in row.iter().enumerate() {
-                    scanline[pixel_index * 3] = pixel.r() << 3;
-                    scanline[pixel_index * 3 + 1] = pixel.g() << 2;
-                    scanline[pixel_index * 3 + 2] = pixel.b() << 3;
+            for rows in pixels.chunks_exact(WIDTH * SPI_WRITE_ROWS) {
+                for (transfer_row, row) in rows.chunks_exact(WIDTH).enumerate() {
+                    let row_offset = transfer_row * WIDTH * 3;
+                    for (pixel_index, pixel) in row.iter().enumerate() {
+                        let offset = row_offset + pixel_index * 3;
+                        transfer[offset] = pixel.r() << 3;
+                        transfer[offset + 1] = pixel.g() << 2;
+                        transfer[offset + 2] = pixel.b() << 3;
+                    }
                 }
-                self.spi.write(&scanline)?;
+                self.spi.write(&transfer[..])?;
             }
             Ok(())
         })();

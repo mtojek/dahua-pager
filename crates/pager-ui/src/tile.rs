@@ -7,7 +7,7 @@ use embedded_graphics::{
 
 use crate::{HEIGHT, WIDTH};
 
-pub const RENDER_TILE_HEIGHT: u32 = 16;
+pub const RENDER_TILE_HEIGHT: u32 = 32;
 pub const RENDER_TILE_PIXELS: usize = WIDTH as usize * RENDER_TILE_HEIGHT as usize;
 
 pub struct Rgb565Tile<'a> {
@@ -75,21 +75,28 @@ mod tests {
     #[test]
     fn tile_clears_its_buffer_and_clips_pixels_to_its_rows() {
         let mut pixels = vec![Rgb565::BLACK; RENDER_TILE_PIXELS];
-        let mut tile = Rgb565Tile::new(&mut pixels, 16).unwrap();
+        let row_start = RENDER_TILE_HEIGHT;
+        let mut tile = Rgb565Tile::new(&mut pixels, row_start).unwrap();
 
         tile.clear(Rgb565::RED).unwrap();
         tile.draw_iter([
-            Pixel(Point::new(2, 15), Rgb565::BLUE),
-            Pixel(Point::new(2, 16), Rgb565::BLUE),
-            Pixel(Point::new(2, 31), Rgb565::BLUE),
-            Pixel(Point::new(2, 32), Rgb565::BLUE),
-            Pixel(Point::new(-1, 20), Rgb565::BLUE),
-            Pixel(Point::new(WIDTH as i32, 20), Rgb565::BLUE),
+            Pixel(Point::new(2, row_start as i32 - 1), Rgb565::BLUE),
+            Pixel(Point::new(2, row_start as i32), Rgb565::BLUE),
+            Pixel(
+                Point::new(2, (row_start + RENDER_TILE_HEIGHT - 1) as i32),
+                Rgb565::BLUE,
+            ),
+            Pixel(
+                Point::new(2, (row_start + RENDER_TILE_HEIGHT) as i32),
+                Rgb565::BLUE,
+            ),
+            Pixel(Point::new(-1, row_start as i32 + 4), Rgb565::BLUE),
+            Pixel(Point::new(WIDTH as i32, row_start as i32 + 4), Rgb565::BLUE),
         ])
         .unwrap();
 
         assert_eq!(tile.pixels[2], Rgb565::BLUE);
-        assert_eq!(tile.pixels[2 * WIDTH as usize + 2], Rgb565::RED);
+        assert_eq!(tile.pixels[4 * WIDTH as usize + 2], Rgb565::RED);
         assert_eq!(
             tile.pixels[(RENDER_TILE_HEIGHT as usize - 1) * WIDTH as usize + 2],
             Rgb565::BLUE

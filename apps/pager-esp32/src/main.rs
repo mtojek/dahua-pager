@@ -1,4 +1,3 @@
-mod audio;
 mod inputs;
 mod lcd;
 mod leds;
@@ -7,7 +6,7 @@ mod wifi;
 
 use embedded_graphics::{pixelcolor::Rgb565, prelude::RgbColor};
 use pager_core::Pager;
-use pager_ui::{ConnectionStatus, Ui, RENDER_TILE_PIXELS};
+use pager_ui::{classify_joystick, ConnectionStatus, JoystickRepeater, Ui, RENDER_TILE_PIXELS};
 
 fn main() {
     // Required so esp-idf-sys runtime patches are linked into the firmware.
@@ -91,20 +90,6 @@ fn main() {
     };
     log::info!("[INPUT] buttons use 30 ms debounce; joystick axes use 12-bit ADC1 reads");
 
-    let mut button_audio = match audio::ButtonAudio::new(
-        peripherals.i2s0,
-        peripherals.pins.gpio48,
-        peripherals.pins.gpio47,
-        peripherals.pins.gpio45,
-        peripherals.pins.gpio21,
-    ) {
-        Ok(audio) => Some(audio),
-        Err(error) => {
-            log::error!("[AUDIO] button sound test unavailable: {error}");
-            None
-        }
-    };
-
     let _storage = match storage::run_sd_self_test(
         peripherals.spi3,
         peripherals.pins.gpio39,
@@ -142,19 +127,26 @@ fn main() {
         return;
     }
 
-    let ui = Ui::default();
-    let pager = Pager::default();
+    let mut ui = Ui::default();
+    ui.set_cameras(Vec::new());
+    let mut pager = Pager::default();
     let mut tile_buffer: Box<[Rgb565; RENDER_TILE_PIXELS]> =
         vec![Rgb565::BLACK; RENDER_TILE_PIXELS]
             .into_boxed_slice()
             .try_into()
             .expect("allocated buffer has the requested tile size");
+    let mut transfer_buffer: Box<[u8; lcd::SPI_TRANSFER_BUFFER_SIZE]> =
+        vec![0_u8; lcd::SPI_TRANSFER_BUFFER_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .expect("allocated buffer has the requested SPI transfer size");
     if let Err(error) = display.render_ui(
         &ui,
         &pager,
         ConnectionStatus::NoConfig,
         "--:--",
         &mut tile_buffer,
+        &mut transfer_buffer,
     ) {
         log::error!("[LCD] shared pager UI render failed: {error}");
         return;
@@ -173,6 +165,8 @@ fn main() {
     let started_at = std::time::Instant::now();
     let mut last_heartbeat = started_at;
     let mut last_axis_log = started_at;
+    let mut last_axis_read = started_at;
+    let mut joystick_repeater = JoystickRepeater::default();
     let mut last_x = match joystick_x.read_raw() {
         Ok(value) => value,
         Err(error) => {
@@ -187,6 +181,7 @@ fn main() {
             return;
         }
     };
+    let joystick_center = (last_x, last_y);
     log::info!("[JOYSTICK] initial raw ADC values x={last_x} y={last_y}; move stick to test");
 
     loop {
@@ -194,11 +189,38 @@ fn main() {
             wifi.poll();
         }
 
+        let mut redraw = false;
         for (button_index, button) in buttons.iter_mut().enumerate() {
             if button.poll() {
-                if let Some(audio) = &mut button_audio {
-                    if let Err(error) = audio.play_button_tone(button_index) {
-                        log::error!("[AUDIO] button sound failed: {error}");
+                if button_index == 0 {
+                    let was_asleep = ui.is_asleep();
+                    if ui.press_joystick() {
+                        log::info!(
+                            "[INPUT] joystick press={}; screen={:?}",
+                            if was_asleep {
+                                "wake"
+                            } else {
+                                "toggle area cell"
+                            },
+                            ui.screen
+                        );
+                        redraw = true;
+                    }
+                } else {
+                    let physical_index = button_index - 1;
+                    if let Some(action) = ui.press_action_button(physical_index, &mut pager) {
+                        log::info!(
+                            "[INPUT] BTN{} action={action:?}; screen={:?}",
+                            physical_index + 1,
+                            ui.screen
+                        );
+                        redraw = true;
+                    } else {
+                        log::info!(
+                            "[INPUT] BTN{} has no action on screen={:?}",
+                            physical_index + 1,
+                            ui.screen
+                        );
                     }
                 }
             }
@@ -209,7 +231,7 @@ fn main() {
             return;
         }
 
-        if last_axis_log.elapsed() >= std::time::Duration::from_millis(100) {
+        if last_axis_read.elapsed() >= std::time::Duration::from_millis(30) {
             let current_x = match joystick_x.read_raw() {
                 Ok(value) => value,
                 Err(error) => {
@@ -224,12 +246,42 @@ fn main() {
                     return;
                 }
             };
-            if current_x.abs_diff(last_x) >= 80 || current_y.abs_diff(last_y) >= 80 {
-                log::info!("[JOYSTICK] raw ADC x={current_x} y={current_y}");
-                last_x = current_x;
-                last_y = current_y;
+            let direction =
+                classify_joystick(current_x, current_y, joystick_center.0, joystick_center.1);
+            let now_ms = started_at.elapsed().as_millis() as u64;
+            if let Some(direction) = joystick_repeater.poll(direction, now_ms) {
+                if ui.joystick_move(direction, &mut pager) {
+                    log::info!(
+                        "[INPUT] joystick direction={direction:?}; screen={:?}",
+                        ui.screen
+                    );
+                    redraw = true;
+                }
             }
-            last_axis_log = std::time::Instant::now();
+
+            if last_axis_log.elapsed() >= std::time::Duration::from_millis(100) {
+                if current_x.abs_diff(last_x) >= 80 || current_y.abs_diff(last_y) >= 80 {
+                    log::info!("[JOYSTICK] raw ADC x={current_x} y={current_y}");
+                    last_x = current_x;
+                    last_y = current_y;
+                }
+                last_axis_log = std::time::Instant::now();
+            }
+            last_axis_read = std::time::Instant::now();
+        }
+
+        if redraw {
+            if let Err(error) = display.render_ui(
+                &ui,
+                &pager,
+                ConnectionStatus::NoConfig,
+                "--:--",
+                &mut tile_buffer,
+                &mut transfer_buffer,
+            ) {
+                log::error!("[LCD] redraw failed: {error}");
+                return;
+            }
         }
 
         if last_heartbeat.elapsed() >= std::time::Duration::from_secs(10) {

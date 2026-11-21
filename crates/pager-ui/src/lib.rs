@@ -1,5 +1,7 @@
+mod input;
 mod standby;
 mod tile;
+pub use input::{JoystickDirection, JoystickRepeater, classify_joystick};
 pub use standby::{
     AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, AREA_ROWS, Action, AreaCamera,
     ConnectionStatus, HistoryEntry, Screen, Ui,

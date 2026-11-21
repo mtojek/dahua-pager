@@ -1,3 +1,4 @@
+use crate::JoystickDirection;
 use embedded_graphics::{
     mono_font::{
         MonoTextStyle,
@@ -21,7 +22,6 @@ const BACKGROUND: Rgb565 = Rgb565::new(1, 3, 2);
 const BORDER: Rgb565 = Rgb565::new(4, 8, 5);
 const SECONDARY: Rgb565 = Rgb565::new(18, 38, 19);
 const PRIMARY: Rgb565 = Rgb565::new(28, 58, 29);
-const SELECTION_FILL: Rgb565 = Rgb565::new(2, 12, 24);
 const SELECTION_BORDER: Rgb565 = Rgb565::new(8, 28, 31);
 const CAMERA_ROW_TOP: i32 = 34;
 const CAMERA_ROW_STEP: i32 = 37;
@@ -270,6 +270,75 @@ impl Ui {
             }
             Screen::AreaEditor => [None, None, Some(Action::Back), None],
         }
+    }
+
+    /// Press one of the four physical action buttons in hardware order.
+    pub fn press_action_button(
+        &mut self,
+        button_index: usize,
+        pager: &mut Pager,
+    ) -> Option<Action> {
+        let action = self
+            .physical_actions()
+            .get(button_index)
+            .copied()
+            .flatten()?;
+        self.apply(action, pager);
+        Some(action)
+    }
+
+    /// Apply joystick directions without moving the physical-button focus.
+    pub fn joystick_move(&mut self, direction: JoystickDirection, pager: &mut Pager) -> bool {
+        if self.asleep {
+            return false;
+        }
+
+        match self.screen {
+            Screen::Settings => match direction {
+                JoystickDirection::Up => self.navigate_settings(false),
+                JoystickDirection::Down => self.navigate_settings(true),
+                JoystickDirection::Left | JoystickDirection::Right => return false,
+            },
+            Screen::Schedule => match direction {
+                JoystickDirection::Up => self.change_schedule_value(false),
+                JoystickDirection::Down => self.change_schedule_value(true),
+                JoystickDirection::Left => self.move_schedule_field(false),
+                JoystickDirection::Right => self.move_schedule_field(true),
+            },
+            Screen::AreaCameras => match direction {
+                JoystickDirection::Up => self.apply(Action::PreviousCamera, pager),
+                JoystickDirection::Down => self.apply(Action::NextCamera, pager),
+                JoystickDirection::Left | JoystickDirection::Right => return false,
+            },
+            Screen::AreaEditor if self.area_editor_snapshot_ready() => {
+                let (dx, dy) = match direction {
+                    JoystickDirection::Up => (0, -1),
+                    JoystickDirection::Down => (0, 1),
+                    JoystickDirection::Left => (-1, 0),
+                    JoystickDirection::Right => (1, 0),
+                };
+                self.move_area_cursor(dx, dy);
+            }
+            Screen::History | Screen::Alarm => match direction {
+                JoystickDirection::Left => self.apply(Action::Previous, pager),
+                JoystickDirection::Right => self.apply(Action::Next, pager),
+                JoystickDirection::Up | JoystickDirection::Down => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    /// The joystick press toggles the selected area cell; elsewhere it only wakes the LCD.
+    pub fn press_joystick(&mut self) -> bool {
+        if self.wake_if_asleep() {
+            return true;
+        }
+        if self.area_editor_snapshot_ready() {
+            self.toggle_area_cursor();
+            return true;
+        }
+        false
     }
 
     fn actions(&self) -> Vec<Action> {
@@ -1246,9 +1315,6 @@ fn render_area_cameras<D: DrawTarget<Color = Rgb565>>(
         let top = CAMERA_ROW_TOP + row as i32 * CAMERA_ROW_STEP;
         if i == ui.selected_camera {
             Rectangle::new(Point::new(12, top), Size::new(456, CAMERA_ROW_HEIGHT))
-                .into_styled(PrimitiveStyle::with_fill(SELECTION_FILL))
-                .draw(display)?;
-            Rectangle::new(Point::new(12, top), Size::new(456, CAMERA_ROW_HEIGHT))
                 .into_styled(PrimitiveStyle::with_stroke(SELECTION_BORDER, 1))
                 .draw(display)?;
         }
@@ -1378,9 +1444,6 @@ fn render_settings<D: DrawTarget<Color = Rgb565>>(
         let top = 44 + i as i32 * 58;
         if i == ui.settings_selected {
             Rectangle::new(Point::new(12, top - 8), Size::new(456, 49))
-                .into_styled(PrimitiveStyle::with_fill(SELECTION_FILL))
-                .draw(display)?;
-            Rectangle::new(Point::new(12, top - 8), Size::new(456, 49))
                 .into_styled(PrimitiveStyle::with_stroke(SELECTION_BORDER, 1))
                 .draw(display)?;
         }
@@ -1447,9 +1510,6 @@ fn render_schedule<D: DrawTarget<Color = Rgb565>>(
                 _ => (368, 24),
             };
             let selection = Rectangle::new(Point::new(left, baseline - 19), Size::new(width, 23));
-            selection
-                .into_styled(PrimitiveStyle::with_fill(SELECTION_FILL))
-                .draw(display)?;
             selection
                 .into_styled(PrimitiveStyle::with_stroke(SELECTION_BORDER, 1))
                 .draw(display)?;
@@ -1625,6 +1685,129 @@ mod tests {
         ui.move_focus(true);
         assert_eq!(ui.focused_action(), Some(Action::History));
     }
+
+    #[test]
+    fn physical_action_buttons_follow_the_hardware_order_and_wake_without_action() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        assert_eq!(ui.press_action_button(0, &mut pager), Some(Action::History));
+        assert_eq!(ui.screen, Screen::History);
+        assert_eq!(ui.press_action_button(2, &mut pager), Some(Action::Back));
+        assert_eq!(ui.screen, Screen::Standby);
+        assert_eq!(
+            ui.press_action_button(1, &mut pager),
+            Some(Action::Settings)
+        );
+        assert_eq!(
+            ui.press_action_button(3, &mut pager),
+            Some(Action::OpenSelectedSetting)
+        );
+        assert_eq!(ui.screen, Screen::AreaCameras);
+
+        ui.set_cameras(Vec::new());
+        assert_eq!(ui.press_action_button(3, &mut pager), None);
+        assert_eq!(ui.screen, Screen::AreaCameras);
+
+        ui.screen = Screen::Standby;
+        assert_eq!(ui.press_action_button(2, &mut pager), Some(Action::Sleep));
+        assert!(ui.is_asleep());
+        assert_eq!(ui.press_action_button(3, &mut pager), Some(Action::Wake));
+        assert!(!ui.is_asleep());
+        assert_eq!(pager.mode, Mode::Armed);
+    }
+
+    #[test]
+    fn joystick_directions_navigate_each_supported_screen() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+
+        ui.screen = Screen::Settings;
+        assert!(ui.joystick_move(JoystickDirection::Down, &mut pager));
+        assert_eq!(ui.settings_selected, 1);
+        assert!(ui.joystick_move(JoystickDirection::Up, &mut pager));
+        assert_eq!(ui.settings_selected, 0);
+
+        ui.screen = Screen::Schedule;
+        assert!(ui.joystick_move(JoystickDirection::Left, &mut pager));
+        assert_eq!(ui.schedule_selected_field, 5);
+        assert!(ui.joystick_move(JoystickDirection::Up, &mut pager));
+        assert_eq!(ui.schedule_values().5, 59);
+        assert!(ui.joystick_move(JoystickDirection::Right, &mut pager));
+        assert_eq!(ui.schedule_selected_field, 0);
+        assert!(ui.joystick_move(JoystickDirection::Down, &mut pager));
+        assert!(ui.schedule_values().0);
+
+        ui.set_cameras(vec![
+            AreaCamera::new(1, "Backyard"),
+            AreaCamera::new(2, "Garage"),
+        ]);
+        ui.screen = Screen::AreaCameras;
+        assert!(ui.joystick_move(JoystickDirection::Down, &mut pager));
+        assert_eq!(ui.selected_camera(), 1);
+        assert!(ui.joystick_move(JoystickDirection::Up, &mut pager));
+        assert_eq!(ui.selected_camera(), 0);
+
+        ui.screen = Screen::History;
+        ui.set_history(vec![
+            HistoryEntry {
+                id: 1,
+                camera_name: "Backyard".into(),
+                timestamp: "10:00".into(),
+                description: "Human".into(),
+                snapshot_file: None,
+            },
+            HistoryEntry {
+                id: 2,
+                camera_name: "Garage".into(),
+                timestamp: "10:01".into(),
+                description: "Human".into(),
+                snapshot_file: None,
+            },
+        ]);
+        assert!(ui.joystick_move(JoystickDirection::Left, &mut pager));
+        assert_eq!(ui.selected_history_entry().unwrap().id, 1);
+        assert!(ui.joystick_move(JoystickDirection::Right, &mut pager));
+        assert_eq!(ui.selected_history_entry().unwrap().id, 2);
+    }
+
+    #[test]
+    fn joystick_edits_area_cursor_and_center_toggles_only_loaded_cells() {
+        let mut ui = Ui::default();
+        ui.set_cameras(vec![AreaCamera::new(1, "Backyard")]);
+        ui.screen = Screen::AreaEditor;
+        let mut pager = Pager::default();
+
+        ui.cameras[0].snapshot_loading = true;
+        assert!(!ui.joystick_move(JoystickDirection::Right, &mut pager));
+        assert!(!ui.press_joystick());
+        assert_eq!(ui.area_cursor, (0, 0));
+        assert!(!ui.cameras[0].mask[0][0]);
+
+        ui.set_camera_image(
+            1,
+            Some(vec![
+                Rgb565::WHITE;
+                (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize
+            ]),
+        );
+        assert!(ui.joystick_move(JoystickDirection::Right, &mut pager));
+        assert!(ui.joystick_move(JoystickDirection::Down, &mut pager));
+        assert_eq!(ui.area_cursor, (1, 1));
+        assert!(ui.press_joystick());
+        assert!(ui.cameras[0].mask[1][1]);
+    }
+
+    #[test]
+    fn joystick_direction_does_not_wake_or_navigate_sleeping_ui() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        ui.apply(Action::Sleep, &mut pager);
+        assert!(!ui.joystick_move(JoystickDirection::Down, &mut pager));
+        assert!(ui.is_asleep());
+        assert!(ui.press_joystick());
+        assert!(!ui.is_asleep());
+    }
+
     struct Canvas(Vec<Rgb565>);
     impl OriginDimensions for Canvas {
         fn size(&self) -> Size {
@@ -1645,6 +1828,37 @@ mod tests {
             Ok(())
         }
     }
+
+    #[test]
+    fn selected_menu_items_use_outline_without_filling_the_background() {
+        let pager = Pager::default();
+        let mut ui = Ui {
+            screen: Screen::Settings,
+            ..Ui::default()
+        };
+
+        let mut settings = Canvas(vec![Rgb565::BLACK; 480 * 320]);
+        ui.render(&mut settings, &pager, ConnectionStatus::Online, "22:15")
+            .unwrap();
+        assert_eq!(settings.0[40 * 480 + 460], BACKGROUND);
+        assert_eq!(settings.0[40 * 480 + 12], SELECTION_BORDER);
+
+        ui.screen = Screen::Schedule;
+        let mut schedule = Canvas(vec![Rgb565::BLACK; 480 * 320]);
+        ui.render(&mut schedule, &pager, ConnectionStatus::Online, "22:15")
+            .unwrap();
+        assert_eq!(schedule.0[74 * 480 + 245], BACKGROUND);
+        assert_eq!(schedule.0[74 * 480 + 216], SELECTION_BORDER);
+
+        ui.set_cameras(vec![AreaCamera::new(1, "Camera")]);
+        ui.screen = Screen::AreaCameras;
+        let mut cameras = Canvas(vec![Rgb565::BLACK; 480 * 320]);
+        ui.render(&mut cameras, &pager, ConnectionStatus::Online, "22:15")
+            .unwrap();
+        assert_eq!(cameras.0[40 * 480 + 460], BACKGROUND);
+        assert_eq!(cameras.0[40 * 480 + 12], SELECTION_BORDER);
+    }
+
     #[test]
     fn all_modes_and_connection_states_keep_recent_events_body_unchanged() {
         let ui = Ui::default();
