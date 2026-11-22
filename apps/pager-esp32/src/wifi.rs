@@ -6,9 +6,10 @@ use esp_idf_svc::{
     nvs::EspDefaultNvsPartition,
     wifi::{AuthMethod, ClientConfiguration, Configuration, EspWifi},
 };
-use std::{fs, time::Instant};
+use pager_dahua::Config;
+use pager_ui::ConnectionStatus;
+use std::time::Instant;
 
-const CONFIG_PATH: &str = "/sdcard/config.esp32.json";
 const FIRST_RETRY_SECS: u64 = 2;
 const MAX_RETRY_SECS: u64 = 30;
 const STATUS_POLL_SECS: u64 = 1;
@@ -23,8 +24,15 @@ pub struct WifiConnection {
 }
 
 impl WifiConnection {
-    pub fn start(modem: Modem<'static>) -> Result<Self, String> {
-        let (ssid, password) = load_credentials()?;
+    pub fn is_online(&self) -> bool {
+        self.previously_up
+    }
+
+    pub fn start(modem: Modem<'static>, config: &Config) -> Result<Self, String> {
+        let wifi_settings =
+            config.esp32.wifi.as_ref().ok_or_else(|| {
+                "Wi-Fi settings are missing from the ESP32 config section".to_owned()
+            })?;
         let event_loop = EspSystemEventLoop::take()
             .map_err(|error| format!("system event loop initialization failed: {error}"))?;
         let nvs = EspDefaultNvsPartition::take()
@@ -32,17 +40,19 @@ impl WifiConnection {
         let mut wifi = EspWifi::new(modem, event_loop, Some(nvs))
             .map_err(|error| format!("Wi-Fi driver initialization failed: {error}"))?;
 
-        let auth_method = if password.is_empty() {
+        let auth_method = if wifi_settings.password.is_empty() {
             AuthMethod::None
         } else {
             AuthMethod::WPA2Personal
         };
         wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-            ssid: ssid
+            ssid: wifi_settings
+                .ssid
                 .as_str()
                 .try_into()
                 .map_err(|_| "configured Wi-Fi SSID is too long".to_owned())?,
-            password: password
+            password: wifi_settings
+                .password
                 .as_str()
                 .try_into()
                 .map_err(|_| "configured Wi-Fi password is too long".to_owned())?,
@@ -69,9 +79,9 @@ impl WifiConnection {
     }
 
     /// Poll link state and request reconnection with exponential backoff.
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self) -> Option<ConnectionStatus> {
         if self.status_poll_at.elapsed().as_secs() < STATUS_POLL_SECS {
-            return;
+            return None;
         }
         self.status_poll_at = Instant::now();
 
@@ -86,6 +96,7 @@ impl WifiConnection {
                     Ok(true) if !self.previously_up => {
                         self.previously_up = true;
                         log::info!("[WIFI] STATUS Connected -> Online; network interface has an IP address");
+                        return Some(ConnectionStatus::WifiConnected);
                     }
                     Ok(false) if self.previously_up => {
                         self.previously_up = false;
@@ -100,6 +111,7 @@ impl WifiConnection {
                 }
             }
             Ok(false) => {
+                let was_online = self.previously_up;
                 if self.previously_connected || self.previously_up {
                     let previous = if self.previously_up {
                         "Online"
@@ -117,10 +129,15 @@ impl WifiConnection {
                 }
                 if Instant::now() >= self.retry_at {
                     self.try_connect();
+                    return Some(ConnectionStatus::WifiConnecting);
+                }
+                if was_online {
+                    return Some(ConnectionStatus::WifiOffline);
                 }
             }
             Err(error) => log::error!("[WIFI] connection status read failed: {error}"),
         }
+        None
     }
 
     fn try_connect(&mut self) {
@@ -131,13 +148,4 @@ impl WifiConnection {
         self.retry_at = Instant::now() + std::time::Duration::from_secs(self.retry_delay_secs);
         self.retry_delay_secs = (self.retry_delay_secs * 2).min(MAX_RETRY_SECS);
     }
-}
-
-fn load_credentials() -> Result<(String, String), String> {
-    let contents = fs::read_to_string(CONFIG_PATH)
-        .map_err(|error| format!("could not read {CONFIG_PATH}: {error}"))?;
-    let credentials = pager_core::parse_wifi_credentials(&contents)
-        .map_err(|error| format!("{CONFIG_PATH}: {error}"))?;
-    log::info!("[WIFI] local credentials found on SD; values hidden");
-    Ok(credentials)
 }

@@ -1,6 +1,9 @@
 //! Minimal ILI9488 bring-up for the LOLIN S3 display wiring from `crd-esp32`.
 
-use embedded_graphics::{pixelcolor::Rgb565, prelude::RgbColor};
+use embedded_graphics::{
+    pixelcolor::Rgb565,
+    prelude::{Point, RgbColor},
+};
 use esp_idf_svc::{
     hal::{
         delay::FreeRtos,
@@ -39,6 +42,8 @@ pub struct Lcd<'d> {
 }
 
 impl<'d> Lcd<'d> {
+    // Keep every board pin explicit at the hardware construction boundary.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spi_peripheral: SPI2<'d>,
         sck: impl OutputPin + 'd,
@@ -100,8 +105,8 @@ impl<'d> Lcd<'d> {
         })
     }
 
-    /// Polls the XPT2046 once and logs touch-down, significant movement, and release.
-    pub fn poll_touch(&mut self) -> Result<(), EspError> {
+    /// Poll the XPT2046; return true on the first valid sample of a touch.
+    pub fn poll_touch(&mut self) -> Result<Option<Point>, EspError> {
         let irq_high = self.touch_irq.is_high();
         if irq_high {
             if self.touch_irq_was_low {
@@ -110,7 +115,7 @@ impl<'d> Lcd<'d> {
             }
             self.last_touch_log = None;
             self.touch_invalid_sample_logged = false;
-            return Ok(());
+            return Ok(None);
         }
 
         if !irq_high && !self.touch_irq_was_low {
@@ -146,7 +151,7 @@ impl<'d> Lcd<'d> {
                 );
                 self.touch_invalid_sample_logged = true;
             }
-            return Ok(());
+            return Ok(self.last_touch_log.map(|(x, y)| Point::new(x, y)));
         }
         self.touch_invalid_sample_logged = false;
 
@@ -165,7 +170,7 @@ impl<'d> Lcd<'d> {
             );
             self.last_touch_log = Some((x, y));
         }
-        Ok(())
+        Ok(Some(Point::new(x, y)))
     }
 
     fn read_touch_12bit(&mut self, command: u8) -> Result<u16, EspError> {
@@ -206,6 +211,11 @@ impl<'d> Lcd<'d> {
         transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
     ) -> Result<(), EspError> {
         let started_at = std::time::Instant::now();
+        log::info!(
+            "[LCD] full redraw begin screen={:?} asleep={}",
+            ui.screen,
+            ui.is_asleep()
+        );
         for row_start in (0..HEIGHT).step_by(RENDER_TILE_HEIGHT as usize) {
             {
                 let mut tile = Rgb565Tile::new(tile_buffer, row_start as u32)
@@ -218,8 +228,19 @@ impl<'d> Lcd<'d> {
             self.write_rgb565_tile(row_start, tile_buffer, transfer_buffer)?;
         }
 
+        // The panel can occasionally remain black after an awake redraw, so
+        // reassert visibility. Sleep also turns off the physical backlight.
+        if ui.is_asleep() {
+            self.backlight.set_low()?;
+        } else {
+            self.command(0x29)?; // ILI9488 Display ON
+            self.backlight.set_high()?;
+        }
+
         log::info!(
-            "[LCD] full redraw complete elapsed_ms={}",
+            "[LCD] full redraw complete screen={:?} asleep={} elapsed_ms={}",
+            ui.screen,
+            ui.is_asleep(),
             started_at.elapsed().as_millis()
         );
         Ok(())

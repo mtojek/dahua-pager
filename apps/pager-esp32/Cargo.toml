@@ -18,6 +18,7 @@ opt-level = "z"
 
 [dependencies]
 log = "0.4"
+digest_auth = "0.3.1"
 esp-idf-svc = "0.53"
 serde_json = "1"
 embedded-graphics = "0.8.2"
@@ -30,3 +31,6 @@ embuild = "0.33.5"
 
 [workspace]
 resolver = "2"
+
+[patch.crates-io]
+jpeg-decoder = { path = "../../vendor/jpeg-decoder" }

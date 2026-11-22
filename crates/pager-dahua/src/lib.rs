@@ -10,12 +10,12 @@ use reqwest::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-#[cfg(feature = "native")]
-use std::time::Duration;
 use std::{
+    cell::Cell,
     fmt,
     io::{self, BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 #[cfg(feature = "native")]
 pub use subscription::{ConnectionState, RetryPolicy, Subscription};
@@ -33,15 +33,73 @@ const CHANNEL_TITLES_PATH: &str = "/cgi-bin/configManager.cgi?action=getConfig&n
 
 const MAX_PART: usize = 256 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
-#[cfg(feature = "native")]
-const MAX_SNAPSHOT: u64 = 8 * 1024 * 1024;
+pub const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_HISTORY_METADATA_BYTES: u64 = 512 * 1024;
+pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const AREA_MASK_BITS: usize = 32 * 20;
 const AREA_MASK_BYTES: usize = AREA_MASK_BITS / 8;
 pub const DEFAULT_DEV_STORAGE_BUDGET_MB: u64 = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundedReadError {
+    Read,
+    TooLarge,
+    InsufficientMemory,
+}
+
+/// Deadline measured from the most recent complete, valid stream message.
+/// Partial network bytes must not keep a stale event subscription alive.
+#[derive(Debug)]
+pub struct MessageDeadline {
+    timeout: Duration,
+    deadline: Cell<Instant>,
+}
+
+impl MessageDeadline {
+    pub fn new(timeout: Duration, now: Instant) -> Option<Self> {
+        (!timeout.is_zero()).then(|| Self {
+            timeout,
+            deadline: Cell::new(now + timeout),
+        })
+    }
+
+    pub fn refresh(&self, now: Instant) {
+        self.deadline.set(now + self.timeout);
+    }
+
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now >= self.deadline.get()
+    }
+}
+
+/// Read a bounded body without allowing allocation failure to abort the app.
+pub fn read_limited_bytes<R: Read>(
+    mut reader: R,
+    limit: u64,
+) -> std::result::Result<Vec<u8>, BoundedReadError> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let count = reader
+            .read(&mut chunk)
+            .map_err(|_| BoundedReadError::Read)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        if (bytes.len() as u64).saturating_add(count as u64) > limit {
+            return Err(BoundedReadError::TooLarge);
+        }
+        bytes
+            .try_reserve(count)
+            .map_err(|_| BoundedReadError::InsufficientMemory)?;
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     Config,
+    ConfigIo(&'static str, io::ErrorKind),
     Transport,
     HeartbeatTimeout,
     Authentication,
@@ -151,6 +209,56 @@ impl ScheduleSettings {
                 && self.auto_arm_hour == self.auto_disarm_hour
                 && self.auto_arm_minute == self.auto_disarm_minute)
     }
+
+    pub fn mode_at_minute(&self, minute: u16) -> Option<ScheduledMode> {
+        if minute >= 1_440 {
+            return None;
+        }
+        let arm = self
+            .auto_arm_enabled
+            .then_some(u16::from(self.auto_arm_hour) * 60 + u16::from(self.auto_arm_minute));
+        let disarm = self
+            .auto_disarm_enabled
+            .then_some(u16::from(self.auto_disarm_hour) * 60 + u16::from(self.auto_disarm_minute));
+        match (arm, disarm) {
+            (Some(arm), Some(disarm)) if arm < disarm => Some(if (arm..disarm).contains(&minute) {
+                ScheduledMode::Armed
+            } else {
+                ScheduledMode::Disarmed
+            }),
+            (Some(arm), Some(disarm)) if arm > disarm => {
+                Some(if minute >= arm || minute < disarm {
+                    ScheduledMode::Armed
+                } else {
+                    ScheduledMode::Disarmed
+                })
+            }
+            (Some(_), Some(_)) => None,
+            (Some(arm), None) => (minute >= arm).then_some(ScheduledMode::Armed),
+            (None, Some(disarm)) => (minute >= disarm).then_some(ScheduledMode::Disarmed),
+            (None, None) => None,
+        }
+    }
+
+    pub fn transition_at_minute(&self, minute: u16) -> Option<ScheduledMode> {
+        if self.auto_arm_enabled
+            && minute == u16::from(self.auto_arm_hour) * 60 + u16::from(self.auto_arm_minute)
+        {
+            Some(ScheduledMode::Armed)
+        } else if self.auto_disarm_enabled
+            && minute == u16::from(self.auto_disarm_hour) * 60 + u16::from(self.auto_disarm_minute)
+        {
+            Some(ScheduledMode::Disarmed)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduledMode {
+    Armed,
+    Disarmed,
 }
 
 fn default_arm_hour() -> u8 {
@@ -268,10 +376,125 @@ impl<'de> Deserialize<'de> for CameraSettings {
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let bytes = std::fs::read(path).map_err(|_| Error::Config)?;
+        let path = path.as_ref();
+        match Self::read_validated(path) {
+            Ok(config) => {
+                // A backup left after a successful replacement is stale now.
+                let _ = std::fs::remove_file(sidecar_path(path, "bak"));
+                Ok(config)
+            }
+            Err(primary_error) => {
+                let backup = sidecar_path(path, "bak");
+                let config = Self::read_validated(&backup).map_err(|_| primary_error)?;
+                if path.exists() {
+                    std::fs::remove_file(path).map_err(|_| Error::Config)?;
+                }
+                std::fs::rename(&backup, path).map_err(|_| Error::Config)?;
+                Ok(config)
+            }
+        }
+    }
+
+    fn read_validated(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path).map_err(|_| Error::Config)?;
+        let bytes = read_limited_bytes(file, MAX_CONFIG_BYTES).map_err(|_| Error::Config)?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Config)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Save a validated configuration without relying on FAT rename-overwrite behavior.
+    pub fn save(path: impl AsRef<Path>, config: &Self) -> Result<()> {
+        config.validate()?;
+        let encoded = serde_json::to_vec_pretty(config).map_err(|_| Error::Config)?;
+        if encoded.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(Error::Config);
+        }
+        let path = path.as_ref();
+
+        // Recover an interrupted previous save before starting another one.
+        let backup = sidecar_path(path, "bak");
+        if backup.exists() && !path.exists() {
+            let _ = Self::load(path)?;
+        }
+
+        let existing_metadata = if path.exists() {
+            Self::read_validated(path)?;
+            Some(
+                std::fs::metadata(path)
+                    .map_err(|error| Error::ConfigIo("inspect existing config", error.kind()))?,
+            )
+        } else {
+            None
+        };
+
+        if backup.exists() {
+            std::fs::remove_file(&backup)
+                .map_err(|error| Error::ConfigIo("remove stale config backup", error.kind()))?;
+        }
+
+        let temporary = sidecar_path(path, &format!("{}.tmp", std::process::id()));
+        match std::fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::ConfigIo(
+                    "remove stale config temporary file",
+                    error.kind(),
+                ));
+            }
+        }
+        let write_result = (|| {
+            let mut file = std::fs::File::create(&temporary)
+                .map_err(|error| Error::ConfigIo("create config temporary file", error.kind()))?;
+            #[cfg(not(target_os = "espidf"))]
+            if let Some(metadata) = &existing_metadata {
+                file.set_permissions(metadata.permissions())
+                    .map_err(|error| {
+                        Error::ConfigIo("set config temporary file permissions", error.kind())
+                    })?;
+            }
+            file.write_all(&encoded)
+                .map_err(|error| Error::ConfigIo("write config temporary file", error.kind()))?;
+            file.sync_all()
+                .map_err(|error| Error::ConfigIo("sync config temporary file", error.kind()))
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+
+        if existing_metadata.is_some()
+            && let Err(error) = std::fs::rename(path, &backup)
+        {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(Error::ConfigIo(
+                "move current config to backup",
+                error.kind(),
+            ));
+        }
+
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_file(&temporary);
+            if existing_metadata.is_some()
+                && let Err(restore_error) = std::fs::rename(&backup, path)
+            {
+                // Keep the backup intact so load() can recover it after restart.
+                return Err(Error::ConfigIo(
+                    "replace config and restore backup",
+                    restore_error.kind(),
+                ));
+            }
+            return Err(Error::ConfigIo(
+                "replace config with temporary file",
+                error.kind(),
+            ));
+        }
+
+        if existing_metadata.is_some() {
+            let _ = std::fs::remove_file(backup);
+        }
+        Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != 1
@@ -324,27 +547,14 @@ impl Config {
     }
 
     fn save_updated(path: &Path, updated: &Self) -> Result<()> {
-        let metadata = std::fs::metadata(path).map_err(|_| Error::Config)?;
-        let encoded = serde_json::to_vec_pretty(updated).map_err(|_| Error::Config)?;
-        let temporary = path.with_extension(format!("{}.{}.tmp", "json", std::process::id()));
-        let result = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(|_| Error::Config)?;
-            file.set_permissions(metadata.permissions())
-                .map_err(|_| Error::Config)?;
-            file.write_all(&encoded).map_err(map_io)?;
-            file.sync_all().map_err(map_io)?;
-            drop(file);
-            std::fs::rename(&temporary, path).map_err(map_io)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(temporary);
-        }
-        result
+        Self::save(path, updated)
     }
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{suffix}"));
+    path.parent().unwrap_or_else(|| Path::new(".")).join(name)
 }
 fn validate_base_url(value: &str) -> Result<()> {
     let (scheme, remainder) = value.split_once("://").ok_or(Error::Config)?;
@@ -416,6 +626,30 @@ pub enum Message {
     Heartbeat,
     Event(Event),
 }
+
+/// Extract the NVR event timestamp as Unix milliseconds, if it is valid.
+/// `UTC` is preferred because it can include fractional seconds; `RealUTC` is
+/// the integer-second fallback present on some Dahua event types.
+pub fn event_timestamp_utc_ms(event: &Event) -> Option<u64> {
+    event
+        .data
+        .get("UTC")
+        .and_then(Value::as_f64)
+        .filter(|timestamp| timestamp.is_finite() && *timestamp > 0.0)
+        .and_then(|timestamp| {
+            let millis = timestamp * 1_000.0;
+            (millis < u64::MAX as f64).then_some(millis as u64)
+        })
+        .or_else(|| {
+            event
+                .data
+                .get("RealUTC")
+                .and_then(Value::as_u64)
+                .filter(|timestamp| *timestamp > 0)
+                .and_then(|timestamp| timestamp.checked_mul(1_000))
+        })
+}
+
 pub fn parse_message(bytes: &[u8]) -> Result<Message> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::Protocol)?
@@ -450,12 +684,95 @@ pub fn parse_message(bytes: &[u8]) -> Result<Message> {
     }))
 }
 
+/// Extract validated 4K human rectangles from a Dahua SmartMotionHuman Start.
+/// Coordinates use the recorder's 0..8192 plane; Stop and malformed events are
+/// intentionally ignored so callers cannot create an alarm from partial data.
+pub fn human_detection(event: &Event) -> Option<(Vec<[u16; 4]>, String)> {
+    if event.code != "SmartMotionHuman" || event.action != "Start" {
+        return None;
+    }
+    let timestamp = event.data.get("LocaleTime")?.as_str()?.to_owned();
+    let objects = event.data.get("object")?.as_array()?;
+    let rectangles = objects
+        .iter()
+        .filter_map(|object| {
+            let coordinates = object.get("Rect")?.as_array()?;
+            if coordinates.len() != 4 {
+                return None;
+            }
+            let values: Vec<u16> = coordinates
+                .iter()
+                .map(|value| u16::try_from(value.as_u64()?).ok())
+                .collect::<Option<_>>()?;
+            let rect: [u16; 4] = values.try_into().ok()?;
+            (rect[0] < rect[2] && rect[1] < rect[3] && rect[2] <= 8192 && rect[3] <= 8192)
+                .then_some(rect)
+        })
+        .collect::<Vec<_>>();
+    (!rectangles.is_empty()).then_some((rectangles, timestamp))
+}
+
 /// HTTP transfer decoding is handled by reqwest. This parses the MIME parts only.
 pub struct MultipartReader<R: Read> {
     reader: BufReader<R>,
     boundary: String,
     ended: bool,
 }
+
+/// Extract and validate the boundary from a Dahua multipart event response.
+pub fn parse_event_multipart_boundary(content_type: &str) -> Result<String> {
+    let mut parts = content_type.split(';');
+    if !parts
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("multipart/x-mixed-replace")
+    {
+        return Err(Error::Protocol);
+    }
+    let mut boundary = None;
+    for part in parts {
+        if let Some((key, value)) = part.trim().split_once('=') {
+            if !key.eq_ignore_ascii_case("boundary") {
+                continue;
+            }
+            if boundary.is_some() {
+                return Err(Error::Protocol);
+            }
+            boundary = Some(value.trim().trim_matches('"').to_owned());
+        }
+    }
+    let boundary = boundary.ok_or(Error::Protocol)?;
+    MultipartReader::new(io::empty(), &boundary).map_err(|_| Error::Protocol)?;
+    Ok(boundary)
+}
+
+/// Build a Basic authentication value without exposing the credentials in errors.
+pub fn basic_authorization_header_value(username: &str, password: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let input = format!("{username}:{password}");
+    let bytes = input.as_bytes();
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = *chunk.get(1).unwrap_or(&0);
+        let c = *chunk.get(2).unwrap_or(&0);
+        encoded.push(TABLE[(a >> 2) as usize] as char);
+        encoded.push(TABLE[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            TABLE[(((b & 15) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            TABLE[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    format!("Basic {encoded}")
+}
+
 impl<R: Read> MultipartReader<R> {
     pub fn new(reader: R, boundary: &str) -> Result<Self> {
         if boundary.is_empty()
@@ -719,16 +1036,16 @@ impl DahuaClient {
         }
         if response
             .content_length()
-            .is_some_and(|len| len > MAX_SNAPSHOT)
+            .is_some_and(|len| len > MAX_SNAPSHOT_BYTES)
         {
             return Err(Error::TooLarge);
         }
         let mut bytes = Vec::new();
         response
-            .take(MAX_SNAPSHOT + 1)
+            .take(MAX_SNAPSHOT_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(map_io)?;
-        if bytes.len() as u64 > MAX_SNAPSHOT {
+        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
             return Err(Error::TooLarge);
         }
         // Full decode belongs to the image layer; reject HTML/login pages here.
@@ -856,6 +1173,106 @@ pub fn parse_channel_titles(bytes: &[u8]) -> Result<std::collections::BTreeMap<u
     Ok(titles)
 }
 
+/// Parse an RFC 7231 HTTP Date header into Unix milliseconds.
+pub fn parse_http_date_ms(value: &str) -> Option<u64> {
+    let (_, date) = value.split_once(',')?;
+    let mut parts = date.split_ascii_whitespace();
+    let day = parts.next()?.parse::<u32>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let mut time = parts.next()?.split(':');
+    let hour = time.next()?.parse::<u32>().ok()?;
+    let minute = time.next()?.parse::<u32>().ok()?;
+    let second = time.next()?.parse::<u32>().ok()?;
+    if parts.next()? != "GMT"
+        || day == 0
+        || day > days_in_month(year, month)?
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let year = year.checked_sub(if month <= 2 { 1 } else { 0 })?;
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let adjusted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)?;
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
+    u64::try_from(seconds).ok()?.checked_mul(1_000)
+}
+
+/// Parse and strictly validate a Dahua local timestamp before timezone conversion.
+pub fn parse_local_datetime_components(value: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let (date, time) = value.split_once(' ')?;
+    let mut date = date.split('-');
+    let year = date.next()?.parse::<i32>().ok()?;
+    let month = date.next()?.parse::<u32>().ok()?;
+    let day = date.next()?.parse::<u32>().ok()?;
+    if date.next().is_some() || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let month_days = days_in_month(i64::from(year), month)?;
+    if !(1..=month_days).contains(&day) {
+        return None;
+    }
+    let mut time = time.split(':');
+    let hour = time.next()?.parse::<u32>().ok()?;
+    let minute = time.next()?.parse::<u32>().ok()?;
+    let second = time.next()?.parse::<u32>().ok()?;
+    if time.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some((year, month, day, hour, minute, second))
+}
+
+/// Return the 90% history prune limit and card usage not owned by history.
+pub fn history_storage_budget(
+    total_bytes: u64,
+    free_bytes: u64,
+    tracked_history_bytes: u64,
+) -> Option<(u64, u64)> {
+    if total_bytes == 0 || free_bytes > total_bytes {
+        return None;
+    }
+    let card_used_bytes = total_bytes - free_bytes;
+    Some((
+        total_bytes.saturating_mul(90) / 100,
+        card_used_bytes.saturating_sub(tracked_history_bytes),
+    ))
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    Some(match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return None,
+    })
+}
+
 fn parse_bool(value: &str) -> Result<bool> {
     match value.to_ascii_lowercase().as_str() {
         "true" => Ok(true),
@@ -870,35 +1287,147 @@ fn event_boundary(headers: &reqwest::header::HeaderMap) -> Result<String> {
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .ok_or(Error::Protocol)?;
-    let mut parts = content_type.split(';');
-    if !parts
-        .next()
-        .unwrap_or("")
-        .trim()
-        .eq_ignore_ascii_case("multipart/x-mixed-replace")
-    {
-        return Err(Error::Protocol);
-    }
-    let mut boundary = None;
-    for part in parts {
-        if let Some((key, value)) = part.trim().split_once('=')
-            && key.eq_ignore_ascii_case("boundary")
-        {
-            if boundary.is_some() {
-                return Err(Error::Protocol);
-            }
-            boundary = Some(value.trim().trim_matches('"').to_owned());
-        }
-    }
-    let boundary = boundary.ok_or(Error::Protocol)?;
-    // Reuse the same boundary validation for both transports.
-    MultipartReader::new(std::io::empty(), &boundary)?;
-    Ok(boundary)
+    parse_event_multipart_boundary(content_type)
 }
 
 #[cfg(test)]
 mod camera_settings_tests {
-    use super::{CameraSettings, Config, DEFAULT_DEV_STORAGE_BUDGET_MB, ScheduleSettings};
+    use super::{
+        BoundedReadError, CameraSettings, Config, DEFAULT_DEV_STORAGE_BUDGET_MB, Error,
+        MAX_CONFIG_BYTES, MAX_SNAPSHOT_BYTES, MessageDeadline, ScheduleSettings, ScheduledMode,
+        basic_authorization_header_value, history_storage_budget, parse_event_multipart_boundary,
+        parse_http_date_ms, parse_local_datetime_components, read_limited_bytes, sidecar_path,
+    };
+    use std::{
+        io::Cursor,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn message_deadline_expires_without_fresh_complete_messages() {
+        let start = Instant::now();
+        assert!(MessageDeadline::new(Duration::ZERO, start).is_none());
+        let deadline = MessageDeadline::new(Duration::from_secs(15), start).unwrap();
+        assert!(!deadline.is_expired(start + Duration::from_secs(14)));
+        assert!(deadline.is_expired(start + Duration::from_secs(15)));
+
+        let heartbeat = start + Duration::from_secs(10);
+        deadline.refresh(heartbeat);
+        assert!(!deadline.is_expired(heartbeat + Duration::from_secs(14)));
+        assert!(deadline.is_expired(heartbeat + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn bounded_reader_accepts_the_limit_and_rejects_oversized_bodies() {
+        assert_eq!(MAX_SNAPSHOT_BYTES, 8 * 1024 * 1024);
+        assert_eq!(
+            read_limited_bytes(Cursor::new(b"1234"), 4),
+            Ok(b"1234".to_vec())
+        );
+        assert_eq!(
+            read_limited_bytes(Cursor::new(b"12345"), 4),
+            Err(BoundedReadError::TooLarge)
+        );
+        assert_eq!(read_limited_bytes(Cursor::new(b""), 0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn http_date_converts_to_unix_time_and_rejects_invalid_dates() {
+        assert_eq!(
+            parse_http_date_ms("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777_000)
+        );
+        assert_eq!(parse_http_date_ms("Mon, 29 Feb 2023 12:00:00 GMT"), None);
+        assert_eq!(parse_http_date_ms("Mon, 01 Jan 2024 25:00:00 GMT"), None);
+        assert_eq!(parse_http_date_ms("not a date"), None);
+    }
+
+    #[test]
+    fn schedule_handles_daytime_and_overnight_windows() {
+        let mut schedule = ScheduleSettings {
+            auto_arm_enabled: true,
+            auto_arm_hour: 22,
+            auto_arm_minute: 0,
+            auto_disarm_enabled: true,
+            auto_disarm_hour: 7,
+            auto_disarm_minute: 30,
+        };
+        assert_eq!(
+            schedule.mode_at_minute(21 * 60),
+            Some(ScheduledMode::Disarmed)
+        );
+        assert_eq!(schedule.mode_at_minute(22 * 60), Some(ScheduledMode::Armed));
+        assert_eq!(schedule.mode_at_minute(6 * 60), Some(ScheduledMode::Armed));
+        assert_eq!(
+            schedule.mode_at_minute(7 * 60 + 30),
+            Some(ScheduledMode::Disarmed)
+        );
+        assert_eq!(
+            schedule.transition_at_minute(22 * 60),
+            Some(ScheduledMode::Armed)
+        );
+        assert_eq!(
+            schedule.transition_at_minute(7 * 60 + 30),
+            Some(ScheduledMode::Disarmed)
+        );
+
+        schedule.auto_arm_hour = 8;
+        schedule.auto_disarm_hour = 18;
+        schedule.auto_disarm_minute = 0;
+        assert_eq!(
+            schedule.mode_at_minute(7 * 60 + 59),
+            Some(ScheduledMode::Disarmed)
+        );
+        assert_eq!(schedule.mode_at_minute(8 * 60), Some(ScheduledMode::Armed));
+        assert_eq!(
+            schedule.mode_at_minute(18 * 60),
+            Some(ScheduledMode::Disarmed)
+        );
+        assert_eq!(schedule.mode_at_minute(1_440), None);
+    }
+
+    fn config_file_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pager-{label}-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ))
+    }
+
+    fn valid_config() -> Config {
+        serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "nvr": {
+                    "base_url": "https://example.invalid",
+                    "username": "test-user",
+                    "password": "test-password",
+                    "auth": "digest",
+                    "connect_timeout_secs": 5,
+                    "session_timeout_secs": 30,
+                    "tls_insecure": true
+                },
+                "schedule": {
+                    "auto_arm_enabled": false,
+                    "auto_arm_hour": 22,
+                    "auto_arm_minute": 0,
+                    "auto_disarm_enabled": false,
+                    "auto_disarm_hour": 7,
+                    "auto_disarm_minute": 0
+                },
+                "cameras": [],
+                "dev": {"demo_mode": false, "storage_limit_mb": 64},
+                "esp32": {"wifi": {"ssid": "ExampleWiFi", "password": "example-password"}}
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn remove_config_files(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(sidecar_path(path, "bak"));
+        let _ = std::fs::remove_file(sidecar_path(path, &format!("{}.tmp", std::process::id())));
+    }
 
     #[test]
     fn area_mask_round_trips_as_compact_hex() {
@@ -933,6 +1462,80 @@ mod camera_settings_tests {
     fn malformed_compact_mask_is_rejected() {
         let value = serde_json::json!({ "area_mask": "abcd" });
         assert!(serde_json::from_value::<CameraSettings>(value).is_err());
+    }
+
+    #[test]
+    fn config_save_preserves_schema_order_and_loads_back() {
+        let path = config_file_path("full-config-save");
+        remove_config_files(&path);
+        let config = valid_config();
+
+        Config::save(&path, &config).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+
+        assert!(text.find("schema_version").unwrap() < text.find("\"nvr\"").unwrap());
+        assert!(text.find("\"nvr\"").unwrap() < text.find("\"schedule\"").unwrap());
+        assert!(text.find("\"schedule\"").unwrap() < text.find("\"cameras\"").unwrap());
+        assert!(text.find("\"cameras\"").unwrap() < text.find("\"dev\"").unwrap());
+        assert!(text.find("\"dev\"").unwrap() < text.find("\"esp32\"").unwrap());
+        assert_eq!(loaded.esp32.wifi.as_ref().unwrap().ssid, "ExampleWiFi");
+        assert!(!sidecar_path(&path, "bak").exists());
+        remove_config_files(&path);
+    }
+
+    #[test]
+    fn config_load_recovers_backup_after_interrupted_replacement() {
+        let path = config_file_path("config-recovery");
+        remove_config_files(&path);
+        let backup = sidecar_path(&path, "bak");
+        std::fs::write(&path, serde_json::to_vec(&valid_config()).unwrap()).unwrap();
+        std::fs::rename(&path, &backup).unwrap();
+
+        let loaded = Config::load(&path).unwrap();
+
+        assert_eq!(loaded.esp32.wifi.as_ref().unwrap().ssid, "ExampleWiFi");
+        assert!(path.exists());
+        assert!(!backup.exists());
+        remove_config_files(&path);
+    }
+
+    #[test]
+    fn configuration_reads_and_writes_are_bounded_without_replacing_valid_data() {
+        let path = config_file_path("bounded-config");
+        remove_config_files(&path);
+        let valid = valid_config();
+        Config::save(&path, &valid).unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        let mut oversized = valid_config();
+        oversized.cameras = vec![CameraSettings {
+            camera_id: "x".repeat(MAX_CONFIG_BYTES as usize),
+            area_mask: "0".repeat(160),
+        }];
+        assert!(Config::save(&path, &oversized).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(Config::load(&path).is_ok());
+
+        std::fs::write(&path, vec![b' '; MAX_CONFIG_BYTES as usize + 1]).unwrap();
+        assert!(Config::load(&path).is_err());
+        remove_config_files(&path);
+    }
+
+    #[test]
+    fn failed_config_save_keeps_the_existing_file_intact() {
+        let path = config_file_path("config-save-failure");
+        remove_config_files(&path);
+        let original = valid_config();
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let backup = sidecar_path(&path, "bak");
+        std::fs::create_dir(&backup).unwrap();
+
+        assert!(Config::save(&path, &valid_config()).is_err());
+        assert!(Config::load(&path).is_ok());
+
+        std::fs::remove_dir(backup).unwrap();
+        remove_config_files(&path);
     }
 
     #[test]
@@ -1010,5 +1613,82 @@ mod camera_settings_tests {
         let config: Config = serde_json::from_value(value).unwrap();
         assert!(!config.dev.demo_mode);
         assert_eq!(config.dev.storage_limit_mb, DEFAULT_DEV_STORAGE_BUDGET_MB);
+    }
+
+    #[test]
+    fn basic_authorization_encodes_the_utf8_credentials_with_padding() {
+        assert_eq!(
+            basic_authorization_header_value("Aladdin", "open sesame"),
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        assert_eq!(
+            basic_authorization_header_value("user", ""),
+            "Basic dXNlcjo="
+        );
+        assert_eq!(
+            basic_authorization_header_value("usér", "páss"),
+            "Basic dXPDqXI6cMOhc3M="
+        );
+    }
+
+    #[test]
+    fn event_multipart_boundary_is_extracted_and_validated() {
+        assert_eq!(
+            parse_event_multipart_boundary(
+                "multipart/x-mixed-replace; charset=utf-8; boundary=--camera"
+            )
+            .unwrap(),
+            "--camera"
+        );
+        assert_eq!(
+            parse_event_multipart_boundary("Multipart/X-Mixed-Replace; boundary=\"myboundary\"")
+                .unwrap(),
+            "myboundary"
+        );
+        assert_eq!(
+            parse_event_multipart_boundary("image/jpeg; boundary=x"),
+            Err(Error::Protocol)
+        );
+        assert_eq!(
+            parse_event_multipart_boundary("multipart/x-mixed-replace"),
+            Err(Error::Protocol)
+        );
+        assert_eq!(
+            parse_event_multipart_boundary(
+                "multipart/x-mixed-replace; boundary=first; boundary=second"
+            ),
+            Err(Error::Protocol)
+        );
+        assert_eq!(
+            parse_event_multipart_boundary("multipart/x-mixed-replace; boundary=bad\r\nvalue"),
+            Err(Error::Protocol)
+        );
+    }
+
+    #[test]
+    fn local_event_timestamps_reject_impossible_dates_and_out_of_range_time() {
+        assert_eq!(
+            parse_local_datetime_components("2024-02-29 23:59:59"),
+            Some((2024, 2, 29, 23, 59, 59))
+        );
+        assert_eq!(parse_local_datetime_components("2023-02-29 12:00:00"), None);
+        assert_eq!(parse_local_datetime_components("2024-02-30 12:00:00"), None);
+        assert_eq!(parse_local_datetime_components("2024-01-01 -1:00:00"), None);
+        assert_eq!(parse_local_datetime_components("2024-01-01 24:00:00"), None);
+        assert_eq!(
+            parse_local_datetime_components("2024-01-01 12:00:00 extra"),
+            None
+        );
+    }
+
+    #[test]
+    fn history_storage_budget_tracks_non_history_files_and_caps_at_ninety_percent() {
+        assert_eq!(
+            history_storage_budget(10_000, 2_000, 1_000),
+            Some((9_000, 7_000))
+        );
+        assert_eq!(history_storage_budget(0, 0, 0), None);
+        assert_eq!(history_storage_budget(10_000, 10_001, 0), None);
+        assert_eq!(history_storage_budget(10_000, 0, 12_000), Some((9_000, 0)));
     }
 }

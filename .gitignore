@@ -31,3 +31,5 @@ config.esp32.json
 *.history.json
 *.history/
 /captures/
+
+.DS_Store

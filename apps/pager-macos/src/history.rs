@@ -1,8 +1,9 @@
+use pager_dahua::{BoundedReadError, MAX_HISTORY_METADATA_BYTES, read_limited_bytes};
 use pager_ui::HistoryEntry;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -44,7 +45,20 @@ impl EventHistory {
         let (json_path, snapshot_dir) = paths(config_path);
         Self::remove_temporary_snapshots(&snapshot_dir)?;
         let entries = if json_path.exists() {
-            let content = fs::read(&json_path)?;
+            let file = fs::File::open(&json_path)?;
+            let content =
+                read_limited_bytes(file, MAX_HISTORY_METADATA_BYTES).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        match error {
+                            BoundedReadError::Read => "history metadata read failed",
+                            BoundedReadError::TooLarge => "history metadata exceeds the size limit",
+                            BoundedReadError::InsufficientMemory => {
+                                "insufficient memory for history metadata"
+                            }
+                        },
+                    )
+                })?;
             serde_json::from_slice::<VecDeque<StoredEvent>>(&content)?
         } else {
             VecDeque::new()

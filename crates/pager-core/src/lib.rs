@@ -1,6 +1,26 @@
 //! Platform-independent alarm state. All times are monotonic milliseconds.
 pub const AUDIO_LIMIT_MS: u64 = 300_000;
 pub const QUEUE_LIMIT: usize = 128;
+pub const ALARM_SAMPLE_RATE: u32 = 22_050;
+pub const ALARM_CYCLE_SECONDS: usize = 3;
+
+/// One sample from the repeating three-burst pager pattern used on both targets.
+pub fn pager_alarm_sample(frame: usize) -> i16 {
+    let sample_rate = ALARM_SAMPLE_RATE as usize;
+    let position = frame % (sample_rate * ALARM_CYCLE_SECONDS);
+    let elapsed = position % (sample_rate * 3 / 10);
+    let active = position < sample_rate * 9 / 10 && elapsed < sample_rate * 18 / 100;
+    let edge_frames = sample_rate / 50;
+    let envelope = if active {
+        (elapsed as f32 / edge_frames as f32)
+            .min(1.0)
+            .min(((sample_rate * 18 / 100 - elapsed) as f32 / edge_frames as f32).min(1.0))
+    } else {
+        0.0
+    };
+    let phase = position as f32 / ALARM_SAMPLE_RATE as f32 * 880.0 * std::f32::consts::TAU;
+    (phase.sin() * envelope * (0.32 * i16::MAX as f32)) as i16
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WifiConfigError {
@@ -193,6 +213,30 @@ impl Pager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_pager_pattern_has_three_bursts_and_a_long_pause_without_clipping() {
+        let sample_count = ALARM_SAMPLE_RATE as usize * ALARM_CYCLE_SECONDS;
+        let samples = (0..sample_count)
+            .map(pager_alarm_sample)
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), sample_count);
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.abs() <= (0.32 * i16::MAX as f32) as i16)
+        );
+        for (start, end) in [(0.0, 0.18), (0.3, 0.48), (0.6, 0.78)] {
+            let burst = &samples[(start * ALARM_SAMPLE_RATE as f32) as usize
+                ..(end * ALARM_SAMPLE_RATE as f32) as usize];
+            assert!(burst.iter().any(|sample| sample.abs() > 6_000));
+        }
+        assert!(
+            samples[ALARM_SAMPLE_RATE as usize..]
+                .iter()
+                .all(|sample| *sample == 0)
+        );
+    }
 
     fn wifi_config(ssid: &str, password: &str) -> String {
         serde_json::json!({

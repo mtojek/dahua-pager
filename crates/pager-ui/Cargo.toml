@@ -6,4 +6,8 @@ license.workspace = true
 
 [dependencies]
 embedded-graphics.workspace = true
+jpeg-decoder = { version = "0.3.2", default-features = false }
 pager-core.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

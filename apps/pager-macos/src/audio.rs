@@ -1,11 +1,8 @@
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source, buffer::SamplesBuffer};
 use std::{error::Error, num::NonZeroU16, num::NonZeroU32};
 
-const SAMPLE_RATE: u32 = 22_050;
-const CYCLE_SECONDS: u32 = 3;
-const TONE_HZ: f32 = 880.0;
-const PEAK_LEVEL: f32 = 0.32;
-const EDGE_SECONDS: f32 = 0.02;
+const SAMPLE_RATE: u32 = pager_core::ALARM_SAMPLE_RATE;
+const CYCLE_SECONDS: usize = pager_core::ALARM_CYCLE_SECONDS;
 
 /// In-process playback through rodio/CPAL and the native CoreAudio backend.
 pub struct Audio {
@@ -46,17 +43,8 @@ impl Audio {
 }
 
 fn pager_samples() -> Vec<f32> {
-    (0..SAMPLE_RATE * CYCLE_SECONDS)
-        .map(|i| {
-            let t = i as f32 / SAMPLE_RATE as f32;
-            let phase = t % 0.3;
-            let envelope = if t < 0.9 && phase < 0.18 {
-                (phase / EDGE_SECONDS).min(1.0) * ((0.18 - phase) / EDGE_SECONDS).min(1.0)
-            } else {
-                0.0
-            };
-            (t * TONE_HZ * std::f32::consts::TAU).sin() * envelope * PEAK_LEVEL
-        })
+    (0..SAMPLE_RATE as usize * CYCLE_SECONDS)
+        .map(|frame| pager_core::pager_alarm_sample(frame) as f32 / i16::MAX as f32)
         .collect()
 }
 
@@ -66,12 +54,8 @@ mod tests {
     #[test]
     fn pager_pattern_has_three_bursts_and_a_long_pause_without_clipping() {
         let samples = pager_samples();
-        assert_eq!(samples.len(), (SAMPLE_RATE * CYCLE_SECONDS) as usize);
-        assert!(
-            samples
-                .iter()
-                .all(|s| s.is_finite() && s.abs() <= PEAK_LEVEL)
-        );
+        assert_eq!(samples.len(), SAMPLE_RATE as usize * CYCLE_SECONDS);
+        assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 0.32));
         for (start, end) in [(0.0, 0.18), (0.3, 0.48), (0.6, 0.78)] {
             let burst = &samples
                 [(start * SAMPLE_RATE as f32) as usize..(end * SAMPLE_RATE as f32) as usize];

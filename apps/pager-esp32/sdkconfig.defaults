@@ -1,5 +1,5 @@
 # Give the Rust main task enough stack for standard library startup.
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 
 # Reserve enough stack for ESP-IDF system and event tasks.
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
@@ -11,5 +11,19 @@ CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
 # Keep startup diagnostics visible on the serial console.
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
-# Use the largest standard single-app partition for the current firmware image.
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Match the explicitly configured NVR tls_insecure=true setting (curl -k).
+# Firmware rejects NVR connections when tls_insecure=false until a CA option is configured.
+CONFIG_ESP_TLS_INSECURE=y
+CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y
+
+# LOLIN S3 has 8 MiB octal PSRAM; put large image decode buffers there.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_ESPPSRAM64=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
+# Reserve a 4 MiB app slot; the LOLIN S3 has 16 MiB of flash.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../partitions.csv"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

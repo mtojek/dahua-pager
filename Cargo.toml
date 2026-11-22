@@ -19,3 +19,6 @@ path = "crates/pager-core"
 
 [workspace.dependencies.pager-ui]
 path = "crates/pager-ui"
+
+[patch.crates-io]
+jpeg-decoder = { path = "vendor/jpeg-decoder" }

@@ -20,25 +20,41 @@ from the [crd-esp32 project](https://github.com/mtojek/crd-esp32).
   text list on Standby. History keeps up to 1,000 records.
 - macOS device preview with the 480 × 320 LCD and physical controls.
 - The Mac device preview shows two status LEDs between the red button and LCD:
-  red is on while ARMED; green blinks while local file reads and writes. The
-  ESP32 port will connect these indicators to the actual LEDs and SD activity.
+  red is on while ARMED; green indicates local file reads and writes. The
+  ESP32 firmware drives the physical LEDs and holds green on during SD activity.
+- ESP32-S3 firmware renders the shared 480 × 320 UI and handles the physical
+  buttons, joystick, touch input, LCD sleep and wake.
+- ESP32 Wi-Fi configuration is read from the local SD config. The Dahua HTTPS
+  event transport, Digest authentication, multipart parsing, bounded event
+  queue, heartbeat timeout and reconnect backoff are implemented.
+- Human detections are checked against saved camera masks. Alarm snapshots are
+  fetched asynchronously, stored with event history, and decoded at reduced
+  size for the LCD.
+- ESP32 history uses actual FAT capacity and keeps usage below 90%, pruning old
+  snapshot records when needed. Config and history writes recover from
+  interrupted replacement.
+- ESP32 alarm audio runs independently over I2S; schedule transitions use
+  Central European local time after SNTP or NVR time establishes a trusted
+  clock.
 
 Run the Mac app with `cargo run -p pager-macos`. It reads private
 `config.local.json`; see [README.md](README.md).
 
 ## Remaining work
 
-1. **Schedule port:** use the saved daily Auto-arm/Auto-disarm times on the
-   ESP32 clock. The Mac screen and mode transitions are implemented. See
-   [docs/ui/schedule.md](docs/ui/schedule.md).
-2. **Storage limits:** implement the 90% occupancy threshold against actual SD
-   capacity on the device. The Mac development build already has a configurable
-   artificial budget and prunes oldest complete records and snapshots first.
-3. **ESP32-S3 port:** connect the shared renderer and alarm logic to the actual
-   display, buttons, status LEDs, Wi-Fi, SD card and audio hardware. Measure
-   memory and JPEG decode time on the target device.
-4. **End-to-end validation:** check reconnects, alarms, snapshots, audio and
-   storage failure behavior on the Mac and then on the handheld.
+1. **Target build:** build the current `pager-esp32` code with the ESP-IDF
+   toolchain. Host tests, Clippy and formatting do not compile the standalone
+   ESP-IDF application.
+2. **Hardware end-to-end check:** verify NVR disconnect/reconnect, a real
+   in-area human alarm, snapshot/history save and browsing, ACK/audio behavior,
+   schedule transitions, and recovery after a power cycle on the LOLIN S3.
+3. **SD capacity edge case:** verify pruning and metadata retention on a nearly
+   full card, then confirm configuration and existing history remain intact.
+
+The Mac application and shared-crate test suites are host-verified. ESP32
+runtime behavior is not considered complete until the target build and device
+checks above pass. See [docs/esp32-port-plan.md](docs/esp32-port-plan.md) for
+the detailed sequence.
 
 ## Accepted behavior
 
@@ -50,7 +66,7 @@ Run the Mac app with `cargo run -p pager-macos`. It reads private
 - Alarm and History snapshots come from the NVR after detection; they may show
   a later frame. The original NVR image caption is preserved.
 - The red status LED stays on in ARMED and is off in MUTED and DISARMED. The
-  green status LED blinks during file reads and writes.
+  green status LED stays on during file reads and writes.
 - The Mac history store uses up to 90% of its configurable development budget,
   pruning oldest complete records and snapshots first. If no complete record
   can be pruned, new snapshots are rejected; event metadata is kept when it fits.

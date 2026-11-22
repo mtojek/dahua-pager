@@ -5,7 +5,7 @@ use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Scale, Window,
 use pager_core::{Mode, Pager, Rectangle as AlarmRectangle};
 use pager_dahua::{
     Camera, CameraSettings, Config, ConnectionState, DEFAULT_DEV_STORAGE_BUDGET_MB, DahuaClient,
-    Error as DahuaError, Event, Message, ScheduleSettings, Subscription,
+    Error as DahuaError, Event, MAX_SNAPSHOT_BYTES, Message, ScheduleSettings, Subscription,
 };
 use pager_ui::{
     AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, AREA_ROWS, Action, AreaCamera,
@@ -97,43 +97,19 @@ fn local_minute_key() -> i64 {
 }
 
 fn scheduled_mode_at(schedule: &ScheduleSettings, minute: u16) -> Option<Mode> {
-    let arm = schedule
-        .auto_arm_enabled
-        .then_some(u16::from(schedule.auto_arm_hour) * 60 + u16::from(schedule.auto_arm_minute));
-    let disarm = schedule.auto_disarm_enabled.then_some(
-        u16::from(schedule.auto_disarm_hour) * 60 + u16::from(schedule.auto_disarm_minute),
-    );
-    match (arm, disarm) {
-        (Some(arm), Some(disarm)) if arm < disarm => Some(if (arm..disarm).contains(&minute) {
-            Mode::Armed
-        } else {
-            Mode::Disarmed
-        }),
-        (Some(arm), Some(disarm)) if arm > disarm => Some(if minute >= arm || minute < disarm {
-            Mode::Armed
-        } else {
-            Mode::Disarmed
-        }),
-        (Some(_), Some(_)) => None,
-        (Some(arm), None) => (minute >= arm).then_some(Mode::Armed),
-        (None, Some(disarm)) => (minute >= disarm).then_some(Mode::Disarmed),
-        (None, None) => None,
-    }
+    schedule.mode_at_minute(minute).map(|mode| match mode {
+        pager_dahua::ScheduledMode::Armed => Mode::Armed,
+        pager_dahua::ScheduledMode::Disarmed => Mode::Disarmed,
+    })
 }
 
 fn scheduled_transition_at(schedule: &ScheduleSettings, minute: u16) -> Option<Mode> {
-    if schedule.auto_arm_enabled
-        && minute == u16::from(schedule.auto_arm_hour) * 60 + u16::from(schedule.auto_arm_minute)
-    {
-        Some(Mode::Armed)
-    } else if schedule.auto_disarm_enabled
-        && minute
-            == u16::from(schedule.auto_disarm_hour) * 60 + u16::from(schedule.auto_disarm_minute)
-    {
-        Some(Mode::Disarmed)
-    } else {
-        None
-    }
+    schedule
+        .transition_at_minute(minute)
+        .map(|mode| match mode {
+            pager_dahua::ScheduledMode::Armed => Mode::Armed,
+            pager_dahua::ScheduledMode::Disarmed => Mode::Disarmed,
+        })
 }
 
 fn save_schedule(
@@ -495,37 +471,19 @@ fn start_alarm_snapshot_worker(
 }
 
 fn human_detection(event: &Event) -> Option<(Vec<AlarmRectangle>, String)> {
-    if event.code != "SmartMotionHuman" || event.action != "Start" {
-        return None;
-    }
-    let timestamp = event.data.get("LocaleTime")?.as_str()?.to_owned();
-    // The recorder's 4K human rectangles use its 0..8192 coordinate plane.
-    let objects = event.data.get("object")?.as_array()?;
-    let rectangles: Vec<_> = objects
-        .iter()
-        .filter_map(|object| {
-            let coordinates = object.get("Rect")?.as_array()?;
-            if coordinates.len() != 4 {
-                return None;
-            }
-            let values: Vec<u16> = coordinates
-                .iter()
-                .map(|value| u16::try_from(value.as_u64()?).ok())
-                .collect::<Option<_>>()?;
-            let rect = AlarmRectangle {
-                left: values[0],
-                top: values[1],
-                right: values[2],
-                bottom: values[3],
-            };
-            (rect.left < rect.right
-                && rect.top < rect.bottom
-                && rect.right <= 8192
-                && rect.bottom <= 8192)
-                .then_some(rect)
-        })
-        .collect();
-    (!rectangles.is_empty()).then_some((rectangles, timestamp))
+    let (rectangles, timestamp) = pager_dahua::human_detection(event)?;
+    Some((
+        rectangles
+            .into_iter()
+            .map(|rect| AlarmRectangle {
+                left: rect[0],
+                top: rect[1],
+                right: rect[2],
+                bottom: rect[3],
+            })
+            .collect(),
+        timestamp,
+    ))
 }
 
 fn intersecting_area_rectangle(
@@ -1192,8 +1150,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                         let file_io_active = file_io_active.clone();
                         std::thread::spawn(move || {
                             let _activity = FileIoActivity::begin(file_io_active);
-                            let image = std::fs::read(path)
+                            let image = std::fs::File::open(path)
                                 .map_err(|error| error.to_string())
+                                .and_then(|file| {
+                                    pager_dahua::read_limited_bytes(file, MAX_SNAPSHOT_BYTES)
+                                        .map_err(|error| match error {
+                                            pager_dahua::BoundedReadError::Read => {
+                                                "saved JPEG read failed".to_owned()
+                                            }
+                                            pager_dahua::BoundedReadError::TooLarge => {
+                                                "saved JPEG exceeds the device limit".to_owned()
+                                            }
+                                            pager_dahua::BoundedReadError::InsufficientMemory => {
+                                                "insufficient memory for saved JPEG".to_owned()
+                                            }
+                                        })
+                                })
                                 .and_then(|jpeg| {
                                     decode_snapshot(&jpeg).ok_or_else(|| "invalid JPEG".to_owned())
                                 });
@@ -1607,6 +1579,25 @@ mod status_tests {
                 (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize
             );
         }
+    }
+
+    /// Requires a local NVR config and the `live-nvr-tests` feature.
+    #[test]
+    #[cfg(feature = "live-nvr-tests")]
+    fn live_nvr_event_stream_delivers_a_heartbeat() {
+        let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.local.json");
+        let config = Config::load(config_path).unwrap();
+        let client = DahuaClient::new(config.nvr).unwrap();
+        let mut stream = client.events().unwrap();
+
+        for _ in 0..8 {
+            match stream.next_message().unwrap() {
+                Some(Message::Heartbeat) => return,
+                Some(Message::Event(_)) => {}
+                None => panic!("NVR event stream ended before a heartbeat"),
+            }
+        }
+        panic!("NVR event stream did not deliver a heartbeat within eight messages");
     }
 
     #[test]

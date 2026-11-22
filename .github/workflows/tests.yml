@@ -26,8 +26,36 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check ESP32 formatting
+        run: cargo fmt --manifest-path apps/pager-esp32/Cargo.toml -- --check
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
         run: cargo test --workspace --all-targets --locked
+
+      - name: Test firmware-compatible shared transport
+        run: cargo test -p pager-dahua --no-default-features --lib --locked
+
+  build-esp32:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install ESP32-S3 Rust toolchain
+        uses: esp-rs/xtensa-toolchain@v1
+        with:
+          default: true
+          buildtargets: esp32s3
+          version: "1.97.0"
+          ldproxy: true
+
+      - name: Build ESP32-S3 firmware
+        env:
+          RUSTUP_TOOLCHAIN: esp
+        working-directory: apps/pager-esp32
+        run: cargo build --locked

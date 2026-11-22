@@ -10,10 +10,33 @@ use embedded_graphics::{
     text::{Alignment, Text},
 };
 use pager_core::{Alarm, Mode, Pager};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const AREA_COLUMNS: usize = 32;
 pub const AREA_ROWS: usize = 20;
+
+/// Creates a bounded synthetic human rectangle centered on a selected area cell.
+pub fn demo_rectangle_for_cell(row: usize, col: usize, seed: u32) -> Option<pager_core::Rectangle> {
+    if row >= AREA_ROWS || col >= AREA_COLUMNS {
+        return None;
+    }
+    let mut value = seed.max(1);
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    let width = 600_u16 + (value % 551) as u16;
+    let height = 1_500_u16 + (value.rotate_left(11) % 1_401) as u16;
+    let center_x = ((col * 2 + 1) * 8_192 / (AREA_COLUMNS * 2)) as u16;
+    let center_y = ((row * 2 + 1) * 8_192 / (AREA_ROWS * 2)) as u16;
+    let left = center_x.saturating_sub(width / 2).min(8_192 - width);
+    let top = center_y.saturating_sub(height / 2).min(8_192 - height);
+    Some(pager_core::Rectangle {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
 pub const AREA_IMAGE_WIDTH: u32 = 448;
 pub const AREA_IMAGE_HEIGHT: u32 = 252;
 const HISTORY_LIMIT: usize = 1000;
@@ -68,22 +91,37 @@ pub enum Action {
 pub enum ConnectionStatus {
     NoConfig,
     ConfigError,
+    WifiConnecting,
+    WifiConnected,
+    WifiOffline,
     Connecting,
     Online,
     RetryWaiting,
     Offline,
     Overflow,
 }
+
 impl ConnectionStatus {
     fn label(self) -> &'static str {
         match self {
             Self::NoConfig => "NVR NO CONFIG",
             Self::ConfigError => "NVR CONFIG ERROR",
+            Self::WifiConnecting => "WIFI CONNECTING",
+            Self::WifiConnected => "WIFI CONNECTED",
+            Self::WifiOffline => "WIFI OFFLINE",
             Self::Connecting => "NVR CONNECTING",
             Self::Online => "NVR ONLINE",
             Self::RetryWaiting => "NVR RETRY WAIT",
             Self::Offline => "NVR OFFLINE",
             Self::Overflow => "NVR DATA LOST",
+        }
+    }
+
+    pub fn with_dropped_messages(self, dropped_messages: u64) -> Self {
+        if dropped_messages > 0 && matches!(self, Self::Online | Self::Overflow) {
+            Self::Overflow
+        } else {
+            self
         }
     }
 }
@@ -163,6 +201,40 @@ pub struct HistoryEntry {
     pub timestamp: String,
     pub description: String,
     pub snapshot_file: Option<String>,
+}
+
+/// Reconcile history metadata against files present on storage after an
+/// interrupted snapshot write or prune. Returns whether metadata changed and
+/// filenames that are safe to delete because no event references them.
+pub fn reconcile_history_snapshots(
+    entries: &mut [HistoryEntry],
+    available_files: &[String],
+) -> (bool, Vec<String>) {
+    let available = available_files
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let mut metadata_changed = false;
+    for entry in entries.iter_mut() {
+        if entry
+            .snapshot_file
+            .as_deref()
+            .is_some_and(|file| !available.contains(file))
+        {
+            entry.snapshot_file = None;
+            metadata_changed = true;
+        }
+    }
+    let referenced = entries
+        .iter()
+        .filter_map(|entry| entry.snapshot_file.as_deref())
+        .collect::<HashSet<_>>();
+    let orphaned = available_files
+        .iter()
+        .filter(|file| !referenced.contains(file.as_str()))
+        .cloned()
+        .collect();
+    (metadata_changed, orphaned)
 }
 
 #[derive(Clone, Debug)]
@@ -1601,6 +1673,51 @@ mod tests {
     use crate::{RENDER_TILE_HEIGHT, RENDER_TILE_PIXELS, Rgb565Tile};
 
     #[test]
+    fn history_snapshot_reconciliation_repairs_missing_files_and_finds_orphans() {
+        let mut entries = vec![
+            HistoryEntry {
+                id: 1,
+                camera_name: "Backyard".to_owned(),
+                timestamp: "2026-11-22 10:00:00".to_owned(),
+                description: "Human".to_owned(),
+                snapshot_file: Some("missing.jpg".to_owned()),
+            },
+            HistoryEntry {
+                id: 2,
+                camera_name: "Garage".to_owned(),
+                timestamp: "2026-11-22 10:01:00".to_owned(),
+                description: "Human".to_owned(),
+                snapshot_file: Some("present.jpg".to_owned()),
+            },
+        ];
+        let available = vec!["present.jpg".to_owned(), "orphan.jpg".to_owned()];
+
+        let (metadata_changed, orphaned) = reconcile_history_snapshots(&mut entries, &available);
+
+        assert!(metadata_changed);
+        assert_eq!(entries[0].snapshot_file, None);
+        assert_eq!(entries[1].snapshot_file.as_deref(), Some("present.jpg"));
+        assert_eq!(orphaned, vec!["orphan.jpg"]);
+    }
+
+    #[test]
+    fn demo_detection_rectangle_stays_in_coordinate_plane_and_hits_selected_cell() {
+        let mut ui = Ui::default();
+        let mut camera = AreaCamera::new(1, "Backyard");
+        camera.mask[AREA_ROWS - 1][AREA_COLUMNS - 1] = true;
+        ui.set_cameras(vec![camera]);
+
+        for seed in [0, 1, 0x1234_5678, u32::MAX] {
+            let rect = demo_rectangle_for_cell(AREA_ROWS - 1, AREA_COLUMNS - 1, seed).unwrap();
+            assert!(rect.left < rect.right && rect.top < rect.bottom);
+            assert!(rect.right <= 8192 && rect.bottom <= 8192);
+            assert!(ui.area_contains(0, rect));
+        }
+        assert!(demo_rectangle_for_cell(AREA_ROWS, 0, 1).is_none());
+        assert!(demo_rectangle_for_cell(0, AREA_COLUMNS, 1).is_none());
+    }
+
+    #[test]
     fn modes_and_navigation_work_without_replaying_alarms() {
         let mut ui = Ui::default();
         let mut pager = Pager::default();
@@ -1714,6 +1831,21 @@ mod tests {
         assert_eq!(ui.press_action_button(3, &mut pager), Some(Action::Wake));
         assert!(!ui.is_asleep());
         assert_eq!(pager.mode, Mode::Armed);
+    }
+
+    #[test]
+    fn previous_and_next_in_settings_keep_the_lcd_awake() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        ui.apply(Action::Settings, &mut pager);
+
+        ui.apply(Action::Previous, &mut pager);
+        assert_eq!(ui.screen, Screen::Settings);
+        assert!(!ui.is_asleep());
+
+        ui.apply(Action::Next, &mut pager);
+        assert_eq!(ui.screen, Screen::Settings);
+        assert!(!ui.is_asleep());
     }
 
     #[test]
@@ -1870,6 +2002,9 @@ mod tests {
             for status in [
                 ConnectionStatus::NoConfig,
                 ConnectionStatus::ConfigError,
+                ConnectionStatus::WifiConnecting,
+                ConnectionStatus::WifiConnected,
+                ConnectionStatus::WifiOffline,
                 ConnectionStatus::Connecting,
                 ConnectionStatus::Online,
                 ConnectionStatus::RetryWaiting,
@@ -1896,6 +2031,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dropped_nvr_messages_surface_data_loss_only_while_connected() {
+        assert_eq!(
+            ConnectionStatus::Online.with_dropped_messages(1),
+            ConnectionStatus::Overflow
+        );
+        assert_eq!(
+            ConnectionStatus::Overflow.with_dropped_messages(3),
+            ConnectionStatus::Overflow
+        );
+        assert_eq!(
+            ConnectionStatus::Offline.with_dropped_messages(3),
+            ConnectionStatus::Offline
+        );
+        assert_eq!(
+            ConnectionStatus::Connecting.with_dropped_messages(3),
+            ConnectionStatus::Connecting
+        );
     }
 
     #[test]

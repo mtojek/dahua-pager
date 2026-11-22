@@ -926,6 +926,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+
+[[package]]
 name = "js-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1329,6 +1333,8 @@ name = "pager-ui"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics",
+ "image",
+ "jpeg-decoder",
  "pager-core",
 ]
 

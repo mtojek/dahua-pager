@@ -36,5 +36,6 @@ blue buttons on the right perform the current view's actions, such as Back, ACK
 or Save. Their captions are shown in the desktop case and LCD legend.
 
 The Schedule screen sets daily Auto-arm and Auto-disarm times. See
-[schedule.md](schedule.md) for the controls and transition rules. The ESP32
-port is not implemented yet; see [PLAN.md](../../PLAN.md).
+[schedule.md](schedule.md) for the controls and transition rules. The ESP32-S3
+firmware renders the shared views and implements the pager interactions; target
+build and end-to-end hardware validation remain. See [PLAN.md](../../PLAN.md).

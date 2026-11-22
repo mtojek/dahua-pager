@@ -1,4 +1,6 @@
-use pager_dahua::{Message, MultipartReader, parse_message};
+use pager_dahua::{
+    Message, MultipartReader, event_timestamp_utc_ms, human_detection, parse_message,
+};
 use std::io::{self, Cursor, Read};
 
 fn body(payload: &str) -> Vec<u8> {
@@ -62,6 +64,44 @@ fn unknown_event_types_and_optional_data_are_not_discarded() {
 }
 
 #[test]
+fn event_timestamp_uses_utc_then_real_utc_and_rejects_invalid_values() {
+    let fractional = parse_message(
+        br#"Code=VideoMotion;action=Start;index=1;data={"UTC":1793211709.25,"RealUTC":1793211709}"#,
+    )
+    .unwrap();
+    let Message::Event(fractional) = fractional else {
+        panic!()
+    };
+    assert_eq!(event_timestamp_utc_ms(&fractional), Some(1_793_211_709_250));
+
+    let real_utc = parse_message(
+        br#"Code=VideoMotion;action=Start;index=1;data={"UTC":0,"RealUTC":1793211709}"#,
+    )
+    .unwrap();
+    let Message::Event(real_utc) = real_utc else {
+        panic!()
+    };
+    assert_eq!(event_timestamp_utc_ms(&real_utc), Some(1_793_211_709_000));
+
+    let invalid = parse_message(
+        br#"Code=VideoMotion;action=Start;index=1;data={"UTC":-1,"RealUTC":"invalid"}"#,
+    )
+    .unwrap();
+    let Message::Event(invalid) = invalid else {
+        panic!()
+    };
+    assert_eq!(event_timestamp_utc_ms(&invalid), None);
+
+    let overflow =
+        parse_message(br#"Code=VideoMotion;action=Start;index=1;data={"UTC":18446744073709552}"#)
+            .unwrap();
+    let Message::Event(overflow) = overflow else {
+        panic!()
+    };
+    assert_eq!(event_timestamp_utc_ms(&overflow), None);
+}
+
+#[test]
 fn malformed_events_fail_instead_of_inventing_camera_or_geometry() {
     for bad in [
         "Code=x;action=Start",
@@ -71,6 +111,46 @@ fn malformed_events_fail_instead_of_inventing_camera_or_geometry() {
         "Code=x;Code=y;action=Start;index=0",
     ] {
         assert!(parse_message(bad.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn human_detection_extracts_only_valid_start_rectangles() {
+    let event = parse_message(
+        br#"Code=SmartMotionHuman;action=Start;index=3;data={"LocaleTime":"2026-10-28 19:38:27","object":[{"HumamID":82251,"Rect":[3232,1792,4024,4608]}]}"#,
+    )
+    .unwrap();
+    let Message::Event(event) = event else {
+        panic!()
+    };
+    assert_eq!(
+        human_detection(&event),
+        Some((
+            vec![[3232, 1792, 4024, 4608]],
+            "2026-10-28 19:38:27".to_owned()
+        ))
+    );
+
+    let stop = parse_message(
+        br#"Code=SmartMotionHuman;action=Stop;index=3;data={"LocaleTime":"2026-10-28 19:38:37","object":[{"Rect":[2856,6144,3848,8096]}]}"#,
+    )
+    .unwrap();
+    let Message::Event(stop) = stop else { panic!() };
+    assert_eq!(human_detection(&stop), None);
+
+    for geometry in [
+        "[3232,1792,3232,4608]",
+        "[3232,1792,4024,8193]",
+        "[-1,1792,4024,4608]",
+        "[3232,1792,4024]",
+    ] {
+        let payload = format!(
+            "Code=SmartMotionHuman;action=Start;index=3;data={{\"LocaleTime\":\"t\",\"object\":[{{\"Rect\":{geometry}}}]}}"
+        );
+        let Message::Event(event) = parse_message(payload.as_bytes()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(human_detection(&event), None, "{geometry}");
     }
 }
 

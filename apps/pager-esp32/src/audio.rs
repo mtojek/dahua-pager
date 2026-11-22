@@ -1,4 +1,4 @@
-//! Button-triggered MAX98357A sound diagnostics.
+//! Background pager alarm audio output through the MAX98357A I2S amplifier.
 
 use esp_idf_svc::hal::{
     gpio::{AnyIOPin, Gpio21, Gpio45, Gpio47, Gpio48, Output, PinDriver},
@@ -7,132 +7,115 @@ use esp_idf_svc::hal::{
         I2sDriver, I2sTx, I2S0,
     },
 };
-use std::f32::consts::TAU;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
-const SAMPLE_RATE: u32 = 22_050;
-const TONE_DURATION_MS: u32 = 100;
+const SAMPLE_RATE: u32 = pager_core::ALARM_SAMPLE_RATE;
+const CYCLE_FRAMES: usize = SAMPLE_RATE as usize * pager_core::ALARM_CYCLE_SECONDS;
 const CHUNK_FRAMES: usize = 128;
-const AMPLITUDE: f32 = 5_000.0;
-const BUTTON_FREQUENCIES_HZ: [f32; 5] = [440.0, 523.25, 659.25, 783.99, 987.77];
-const BUTTON_NAMES: [&str; 5] = ["JOYSTICK", "BTN1", "BTN2", "BTN3", "BTN4"];
 
-pub struct ButtonAudio<'d> {
-    i2s: I2sDriver<'d, I2sTx>,
-    amplifier_enable: PinDriver<'d, Output>,
+pub struct AlarmAudio {
+    sounding: Arc<AtomicBool>,
 }
 
-impl<'d> ButtonAudio<'d> {
+impl AlarmAudio {
     pub fn new(
-        i2s: I2S0<'d>,
-        bclk: Gpio48<'d>,
-        data: Gpio47<'d>,
-        ws: Gpio45<'d>,
-        amplifier_enable: Gpio21<'d>,
+        i2s: I2S0<'static>,
+        bclk: Gpio48<'static>,
+        data: Gpio47<'static>,
+        ws: Gpio45<'static>,
+        amplifier_enable: Gpio21<'static>,
     ) -> Result<Self, String> {
         let mut amplifier_enable = PinDriver::output(amplifier_enable)
             .map_err(|error| format!("MAX98357A enable GPIO setup failed: {error}"))?;
         amplifier_enable
             .set_low()
-            .map_err(|error| format!("MAX98357A could not be kept muted at startup: {error}"))?;
-
+            .map_err(|error| format!("MAX98357A could not be muted at startup: {error}"))?;
         let config = StdConfig::philips(SAMPLE_RATE, DataBitWidth::Bits16);
-        let mut i2s =
-            I2sDriver::<I2sTx>::new_std_tx(i2s, &config, bclk, data, AnyIOPin::none(), ws)
-                .map_err(|error| format!("I2S TX initialization failed: {error}"))?;
-        i2s.tx_enable()
-            .map_err(|error| format!("I2S TX start failed: {error}"))?;
-        i2s.tx_disable()
-            .map_err(|error| format!("I2S TX could not be muted after initialization: {error}"))?;
-
+        let i2s = I2sDriver::<I2sTx>::new_std_tx(i2s, &config, bclk, data, AnyIOPin::none(), ws)
+            .map_err(|error| format!("I2S TX initialization failed: {error}"))?;
+        let sounding = Arc::new(AtomicBool::new(false));
+        let worker_sounding = Arc::clone(&sounding);
+        std::thread::Builder::new()
+            .name("pager-audio".to_owned())
+            .stack_size(6 * 1024)
+            .spawn(move || audio_worker(i2s, amplifier_enable, worker_sounding))
+            .map_err(|_| "pager audio worker could not start".to_owned())?;
         log::info!(
-            "[AUDIO] MAX98357A ready; I2S0={} Hz, 16-bit stereo; amplifier muted until a button press",
+            "[AUDIO] MAX98357A alarm output ready; I2S0={} Hz; idle and muted at startup",
             SAMPLE_RATE
         );
-        Ok(Self {
-            i2s,
-            amplifier_enable,
-        })
+        Ok(Self { sounding })
     }
 
-    pub fn play_button_tone(&mut self, button_index: usize) -> Result<(), String> {
-        let Some(&frequency_hz) = BUTTON_FREQUENCIES_HZ.get(button_index) else {
-            return Err(format!(
-                "no test tone mapped for button index {button_index}"
-            ));
-        };
+    pub fn set_sounding(&self, sounding: bool) {
+        self.sounding.store(sounding, Ordering::Release);
+    }
+}
 
-        log::info!(
-            "[AUDIO] button={} tone={} Hz",
-            BUTTON_NAMES[button_index],
-            frequency_hz
-        );
-        self.amplifier_enable
-            .set_high()
-            .map_err(|error| format!("MAX98357A enable failed: {error}"))?;
-        self.i2s
-            .tx_enable()
-            .map_err(|error| format!("I2S TX enable failed: {error}"))?;
+fn audio_worker(
+    mut i2s: I2sDriver<'static, I2sTx>,
+    mut amplifier_enable: PinDriver<'static, Output>,
+    sounding: Arc<AtomicBool>,
+) {
+    let mut was_sounding = false;
+    let mut frame_index = 0_usize;
+    let mut samples = [0_i16; CHUNK_FRAMES * 2];
 
-        let total_frames = (SAMPLE_RATE * TONE_DURATION_MS / 1_000) as usize;
-        let mut samples = [0_i16; CHUNK_FRAMES * 2];
-        let mut frame_offset = 0;
-        let mut phase = 0.0_f32;
-        let phase_step = TAU * frequency_hz / SAMPLE_RATE as f32;
-
-        while frame_offset < total_frames {
-            let frames = CHUNK_FRAMES.min(total_frames - frame_offset);
-            for frame in 0..frames {
-                let absolute_frame = frame_offset + frame;
-                let fade_frames = 160_usize;
-                let attack = (absolute_frame as f32 / fade_frames as f32).min(1.0);
-                let release =
-                    ((total_frames - absolute_frame) as f32 / fade_frames as f32).min(1.0);
-                let sample = (phase.sin() * AMPLITUDE * attack.min(release)) as i16;
-                phase += phase_step;
-                if phase >= TAU {
-                    phase -= TAU;
+    loop {
+        if !sounding.load(Ordering::Acquire) {
+            if was_sounding {
+                if let Err(error) = i2s.tx_disable() {
+                    log::error!("[AUDIO] I2S mute failed: {error}");
                 }
-                samples[frame * 2] = sample;
-                samples[frame * 2 + 1] = sample;
+                if let Err(error) = amplifier_enable.set_low() {
+                    log::error!("[AUDIO] amplifier mute failed: {error}");
+                }
+                was_sounding = false;
+                frame_index = 0;
             }
-
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    samples.as_ptr().cast::<u8>(),
-                    frames * 2 * std::mem::size_of::<i16>(),
-                )
-            };
-            if let Err(error) = self.i2s.write_all(bytes, 1_000) {
-                self.mute_after_playback();
-                return Err(format!("I2S tone write failed: {error}"));
-            }
-            frame_offset += frames;
+            esp_idf_svc::hal::delay::FreeRtos::delay_ms(20);
+            continue;
         }
 
-        // Flush a short silence tail so the final tone frames finish before muting the amplifier.
-        samples.fill(0);
-        let silence = unsafe {
+        if !was_sounding {
+            if let Err(error) = amplifier_enable.set_high() {
+                log::error!("[AUDIO] amplifier enable failed: {error}");
+                esp_idf_svc::hal::delay::FreeRtos::delay_ms(250);
+                continue;
+            }
+            if let Err(error) = i2s.tx_enable() {
+                log::error!("[AUDIO] I2S TX enable failed: {error}");
+                let _ = amplifier_enable.set_low();
+                esp_idf_svc::hal::delay::FreeRtos::delay_ms(250);
+                continue;
+            }
+            was_sounding = true;
+            frame_index = 0;
+            log::info!("[AUDIO] alarm pattern started");
+        }
+
+        for frame in 0..CHUNK_FRAMES {
+            let sample = pager_core::pager_alarm_sample(frame_index + frame);
+            samples[frame * 2] = sample;
+            samples[frame * 2 + 1] = sample;
+        }
+        let bytes = unsafe {
             std::slice::from_raw_parts(
                 samples.as_ptr().cast::<u8>(),
                 samples.len() * std::mem::size_of::<i16>(),
             )
         };
-        if let Err(error) = self.i2s.write_all(silence, 1_000) {
-            self.mute_after_playback();
-            return Err(format!("I2S silence flush failed: {error}"));
+        if let Err(error) = i2s.write_all(bytes, 100) {
+            log::error!("[AUDIO] I2S alarm output failed: {error}");
+            let _ = i2s.tx_disable();
+            let _ = amplifier_enable.set_low();
+            was_sounding = false;
+            esp_idf_svc::hal::delay::FreeRtos::delay_ms(250);
+            continue;
         }
-        esp_idf_svc::hal::delay::FreeRtos::delay_ms(20);
-        self.mute_after_playback();
-        log::info!("[AUDIO] test tone complete; amplifier muted");
-        Ok(())
-    }
-
-    fn mute_after_playback(&mut self) {
-        if let Err(error) = self.i2s.tx_disable() {
-            log::error!("[AUDIO] I2S TX disable failed: {error}");
-        }
-        if let Err(error) = self.amplifier_enable.set_low() {
-            log::error!("[AUDIO] amplifier mute failed: {error}");
-        }
+        frame_index = (frame_index + CHUNK_FRAMES) % CYCLE_FRAMES;
     }
 }

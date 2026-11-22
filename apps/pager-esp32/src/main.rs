@@ -1,12 +1,30 @@
+mod audio;
+mod clock;
+mod history;
 mod inputs;
 mod lcd;
 mod leds;
+mod nvr;
 mod storage;
 mod wifi;
 
 use embedded_graphics::{pixelcolor::Rgb565, prelude::RgbColor};
-use pager_core::Pager;
-use pager_ui::{classify_joystick, ConnectionStatus, JoystickRepeater, Ui, RENDER_TILE_PIXELS};
+use pager_core::{Pager, Rectangle};
+use pager_dahua::{
+    Camera, CameraSettings, Config, NvrConfig, ScheduleSettings, MAX_SNAPSHOT_BYTES,
+};
+use pager_ui::{
+    classify_joystick, resize_rgb24_to_rgb565, Action, AreaCamera, ConnectionStatus, HistoryEntry,
+    JoystickRepeater, TouchEffect, TouchGesture, TouchTracker, Ui, AREA_COLUMNS, AREA_IMAGE_HEIGHT,
+    AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
+};
+use std::{
+    collections::HashMap,
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    thread,
+};
+
+const NVR_UPDATES_PER_LOOP: usize = 16;
 
 fn main() {
     // Required so esp-idf-sys runtime patches are linked into the firmware.
@@ -21,6 +39,9 @@ fn main() {
     log::info!("[INIT] ESP-IDF Rust logger initialized");
     log::info!("[INIT] pager-core, pager-ui, and pager-dahua are build dependencies");
     log::info!("[INIT] Wi-Fi station monitoring enabled when SD config is present");
+    let psram_bytes =
+        unsafe { esp_idf_svc::sys::heap_caps_get_total_size(esp_idf_svc::sys::MALLOC_CAP_SPIRAM) };
+    log::info!("[MEMORY] external PSRAM available={} bytes", psram_bytes);
 
     let peripherals = match esp_idf_svc::hal::peripherals::Peripherals::take() {
         Ok(peripherals) => peripherals,
@@ -29,16 +50,26 @@ fn main() {
             return;
         }
     };
-    let mut status_leds =
-        match leds::StatusLeds::new(peripherals.pins.gpio1, peripherals.pins.gpio2) {
-            Ok(status_leds) => status_leds,
-            Err(error) => {
-                log::error!("[LED] failed to configure status LEDs: {error}");
-                return;
-            }
-        };
+    let mut pager = Pager::default();
+    let mut status_leds = match leds::StatusLeds::new(
+        peripherals.ledc.timer0,
+        peripherals.ledc.channel0,
+        peripherals.ledc.channel1,
+        peripherals.pins.gpio1,
+        peripherals.pins.gpio2,
+    ) {
+        Ok(status_leds) => status_leds,
+        Err(error) => {
+            log::error!("[LED] failed to configure status LEDs: {error}");
+            return;
+        }
+    };
     if let Err(error) = status_leds.startup_test() {
         log::error!("[LED] startup LED test failed: {error}");
+        return;
+    }
+    if let Err(error) = status_leds.set_armed(pager.mode == pager_core::Mode::Armed) {
+        log::error!("[LED] failed to set initial armed status: {error}");
         return;
     }
 
@@ -90,18 +121,63 @@ fn main() {
     };
     log::info!("[INPUT] buttons use 30 ms debounce; joystick axes use 12-bit ADC1 reads");
 
-    let _storage = match storage::run_sd_self_test(
+    let alarm_audio = match audio::AlarmAudio::new(
+        peripherals.i2s0,
+        peripherals.pins.gpio48,
+        peripherals.pins.gpio47,
+        peripherals.pins.gpio45,
+        peripherals.pins.gpio21,
+    ) {
+        Ok(audio) => Some(audio),
+        Err(error) => {
+            log::error!("[AUDIO] alarm audio initialization failed: {error}");
+            None
+        }
+    };
+
+    let storage = match storage::run_sd_self_test(
         peripherals.spi3,
         peripherals.pins.gpio39,
         peripherals.pins.gpio41,
         peripherals.pins.gpio40,
         peripherals.pins.gpio42,
+        &mut status_leds,
     ) {
         Ok(storage) => Some(storage),
         Err(error) => {
             log::error!("[STORAGE] microSD self-test failed: {error}");
             None
         }
+    };
+    let mut config: Option<Config> = match storage.as_ref() {
+        Some(storage) => match storage.load_config(&mut status_leds) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                log::warn!("[CONFIG] {error}");
+                None
+            }
+        },
+        None => {
+            log::warn!("[CONFIG] SD unavailable; full device configuration not loaded");
+            None
+        }
+    };
+    let mut connection_status = match config.as_ref() {
+        Some(config) if config.esp32.wifi.is_some() => ConnectionStatus::WifiConnecting,
+        Some(_) => ConnectionStatus::ConfigError,
+        None => ConnectionStatus::NoConfig,
+    };
+    let mut event_history = match storage.as_ref() {
+        Some(storage) => {
+            match storage.with_activity(&mut status_leds, || history::EventHistory::load(storage)) {
+                Ok(history) => Some(history),
+                Err(error) => {
+                    log::error!("[HISTORY] initialization failed: {error}");
+                    None
+                }
+            }
+        }
+        None => None,
     };
 
     let mut display = match lcd::Lcd::new(
@@ -128,8 +204,21 @@ fn main() {
     }
 
     let mut ui = Ui::default();
-    ui.set_cameras(Vec::new());
-    let mut pager = Pager::default();
+    ui.set_cameras(configured_areas(&config));
+    if let Some(history) = &event_history {
+        ui.set_history(history.entries().to_vec());
+    }
+    if let Some(config) = &config {
+        ui.set_schedule_values((
+            config.schedule.auto_arm_enabled,
+            config.schedule.auto_arm_hour,
+            config.schedule.auto_arm_minute,
+            config.schedule.auto_disarm_enabled,
+            config.schedule.auto_disarm_hour,
+            config.schedule.auto_disarm_minute,
+        ));
+    }
+    let status_displayed_before_network_start = connection_status;
     let mut tile_buffer: Box<[Rgb565; RENDER_TILE_PIXELS]> =
         vec![Rgb565::BLACK; RENDER_TILE_PIXELS]
             .into_boxed_slice()
@@ -143,7 +232,7 @@ fn main() {
     if let Err(error) = display.render_ui(
         &ui,
         &pager,
-        ConnectionStatus::NoConfig,
+        connection_status,
         "--:--",
         &mut tile_buffer,
         &mut transfer_buffer,
@@ -154,19 +243,61 @@ fn main() {
 
     log::info!("[APP] startup complete; shared pager standby displayed");
 
-    let mut wifi = match wifi::WifiConnection::start(peripherals.modem) {
-        Ok(wifi) => Some(wifi),
-        Err(error) => {
-            log::warn!("[WIFI] connection unavailable: {error}");
+    let mut wifi = match config.as_ref() {
+        Some(config) => match wifi::WifiConnection::start(peripherals.modem, config) {
+            Ok(wifi) => Some(wifi),
+            Err(error) => {
+                log::warn!("[WIFI] connection unavailable: {error}");
+                connection_status = ConnectionStatus::ConfigError;
+                None
+            }
+        },
+        None => {
+            log::warn!("[WIFI] skipped because the full ESP32 configuration was not loaded");
             None
         }
     };
+    let mut nvr_monitor = None;
+    let mut nvr_monitor_attempted = false;
+    let mut wifi_loss_latched = false;
+    let mut nvr_dropped_messages = 0_u64;
+    let mut previous_connection_status = status_displayed_before_network_start;
+    let mut camera_refresh: Option<Receiver<Result<Vec<Camera>, String>>> = None;
+    let mut area_snapshot: Option<Receiver<(u32, Result<Vec<Rgb565>, String>)>> = None;
+    let (mut alarm_snapshot_requests, mut alarm_snapshot_results) = match config.as_ref() {
+        Some(config) => match spawn_alarm_snapshot_worker(config.nvr.clone()) {
+            Ok((requests, results)) => (Some(requests), Some(results)),
+            Err(error) => {
+                log::error!("[SNAPSHOT] alarm worker could not start: {error}");
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    let mut alarm_history_ids = HashMap::<u64, (u64, u64)>::new();
+    let mut history_snapshot_attempt = None::<(u64, Option<String>)>;
+    let mut history_snapshot_receiver: Option<(u64, Receiver<Result<Vec<Rgb565>, String>>)> = None;
+    let mut previous_sounding = false;
+
+    let demo_mode = config.as_ref().is_some_and(|config| config.dev.demo_mode);
+    if demo_mode {
+        log::info!("[DEMO] demo_mode enabled; synthetic alarm scheduled 15 seconds after launch");
+    }
+    let demo_alarm_delay = std::time::Duration::from_secs(15);
+    let mut demo_alarm_fired = false;
+
+    clock::configure_local_timezone();
+    let mut last_schedule_minute = None::<i64>;
+    let mut displayed_minute_key = None::<i64>;
 
     let started_at = std::time::Instant::now();
     let mut last_heartbeat = started_at;
     let mut last_axis_log = started_at;
     let mut last_axis_read = started_at;
     let mut joystick_repeater = JoystickRepeater::default();
+    let mut touch_tracker = TouchTracker::default();
+    let mut touch_gesture = TouchGesture::default();
+    let mut seen_event_ids = std::collections::VecDeque::<(u32, u64)>::new();
     let mut last_x = match joystick_x.read_raw() {
         Ok(value) => value,
         Err(error) => {
@@ -185,11 +316,665 @@ fn main() {
     log::info!("[JOYSTICK] initial raw ADC values x={last_x} y={last_y}; move stick to test");
 
     loop {
+        let now_ms = started_at.elapsed().as_millis() as u64;
+        pager.tick(now_ms);
+        let mut redraw = connection_status != previous_connection_status;
+        previous_connection_status = connection_status;
         if let Some(wifi) = &mut wifi {
-            wifi.poll();
+            if let Some(status) = wifi.poll() {
+                if connection_status != status {
+                    log::info!("[LINK] STATUS {connection_status:?} -> {status:?}");
+                    connection_status = status;
+                    redraw = true;
+                }
+                if status == ConnectionStatus::WifiOffline {
+                    wifi_loss_latched = true;
+                } else if status == ConnectionStatus::WifiConnected && wifi.is_online() {
+                    wifi_loss_latched = false;
+                }
+            }
+        }
+        if wifi.as_ref().is_some_and(wifi::WifiConnection::is_online) {
+            clock::start_sntp();
+            clock::poll_sntp_sync();
         }
 
-        let mut redraw = false;
+        if let Some((day, minute)) = clock::local_minute() {
+            let minute_key = day.saturating_mul(1_440) + i64::from(minute);
+            if last_schedule_minute != Some(minute_key) {
+                let scheduled_mode = if last_schedule_minute.is_none() {
+                    config
+                        .as_ref()
+                        .and_then(|config| scheduled_mode_at(&config.schedule, minute))
+                } else {
+                    config
+                        .as_ref()
+                        .and_then(|config| scheduled_transition_at(&config.schedule, minute))
+                };
+                if let Some(mode) = scheduled_mode {
+                    if pager.mode != mode {
+                        log::info!("[SCHEDULE] mode {:?} -> {:?}", pager.mode, mode);
+                        pager.set_mode(mode);
+                        redraw = true;
+                    }
+                }
+                last_schedule_minute = Some(minute_key);
+            }
+            if displayed_minute_key != Some(minute_key) {
+                displayed_minute_key = Some(minute_key);
+                redraw = true;
+            }
+        }
+
+        if !nvr_monitor_attempted && wifi.as_ref().is_some_and(wifi::WifiConnection::is_online) {
+            nvr_monitor_attempted = true;
+            if let Some(config) = config.as_ref() {
+                if config.nvr.tls_insecure {
+                    log::info!(
+                        "[NVR] starting event subscription; endpoint and credentials hidden"
+                    );
+                    match nvr::NvrMonitor::start(config.nvr.clone()) {
+                        Ok(monitor) => nvr_monitor = Some(monitor),
+                        Err(error) => {
+                            connection_status = ConnectionStatus::ConfigError;
+                            log::error!("[NVR] {error}");
+                            redraw = true;
+                        }
+                    }
+                } else {
+                    connection_status = ConnectionStatus::ConfigError;
+                    log::error!(
+                        "[NVR] this firmware currently requires tls_insecure=true for HTTPS"
+                    );
+                    redraw = true;
+                }
+            }
+        }
+        if let Some(monitor) = &nvr_monitor {
+            for _ in 0..NVR_UPDATES_PER_LOOP {
+                let Some(update) = monitor.try_recv() else {
+                    break;
+                };
+                match update {
+                    nvr::NvrUpdate::Time(timestamp_ms) => {
+                        if !clock::is_trusted() {
+                            clock::set_utc_millis(timestamp_ms, "NVR HTTP Date header");
+                            redraw = true;
+                        }
+                    }
+                    nvr::NvrUpdate::Status(status) => {
+                        if wifi_loss_latched {
+                            continue;
+                        }
+                        let status = status.with_dropped_messages(nvr_dropped_messages);
+                        if connection_status != status {
+                            log::info!("[NVR] STATUS {connection_status:?} -> {status:?}");
+                            connection_status = status;
+                            redraw = true;
+                        }
+                    }
+                    nvr::NvrUpdate::Dropped(total) => {
+                        nvr_dropped_messages = total;
+                        if !wifi_loss_latched && connection_status == ConnectionStatus::Online {
+                            connection_status = ConnectionStatus::Overflow;
+                            redraw = true;
+                        }
+                        log::warn!("[NVR] cumulative dropped messages={total}");
+                    }
+                    nvr::NvrUpdate::Message(pager_dahua::Message::Heartbeat) => {
+                        log::info!("[NVR] heartbeat received")
+                    }
+                    nvr::NvrUpdate::Message(pager_dahua::Message::Event(event)) => {
+                        log::info!(
+                            "[NVR] event code={} action={} channel={}",
+                            event.code,
+                            event.action,
+                            event.channel
+                        );
+                        // The NVR's event timestamps are also a clock source when
+                        // the device has no internet access for SNTP. Do this for
+                        // ordinary motion events too; waiting for a valid human
+                        // alarm could leave the schedule disabled indefinitely.
+                        let nvr_timestamp_ms =
+                            pager_dahua::event_timestamp_utc_ms(&event).or_else(|| {
+                                event
+                                    .data
+                                    .get("LocaleTime")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(clock::parse_local_timestamp_ms)
+                            });
+                        if !clock::is_trusted()
+                            && nvr_timestamp_ms.is_some_and(|timestamp| {
+                                clock::set_utc_millis(timestamp, "Dahua event timestamp")
+                            })
+                        {
+                            redraw = true;
+                        }
+                        if demo_mode && event.code == "SmartMotionHuman" {
+                            log::info!(
+                                "[DEMO] suppressing live human event while demo_mode is enabled"
+                            );
+                            continue;
+                        }
+                        let Some((rectangles, timestamp)) = pager_dahua::human_detection(&event)
+                        else {
+                            if event.code == "SmartMotionHuman" {
+                                log::info!(
+                                    "[DETECTION] ignored SmartMotionHuman action={} (only valid Start events alarm)",
+                                    event.action
+                                );
+                            }
+                            continue;
+                        };
+                        let event_id = event.data.get("EventID").and_then(|value| value.as_u64());
+                        if let Some(event_id) = event_id {
+                            let key = (event.channel, event_id);
+                            if seen_event_ids.contains(&key) {
+                                log::info!(
+                                    "[DETECTION] ignored duplicate event channel={}",
+                                    event.channel
+                                );
+                                continue;
+                            }
+                            seen_event_ids.push_back(key);
+                            if seen_event_ids.len() > 128 {
+                                seen_event_ids.pop_front();
+                            }
+                        }
+                        let Some(rectangle) = rectangles
+                            .into_iter()
+                            .map(|rect| Rectangle {
+                                left: rect[0],
+                                top: rect[1],
+                                right: rect[2],
+                                bottom: rect[3],
+                            })
+                            .find(|rect| ui.area_contains(event.channel as u8, *rect))
+                        else {
+                            log::info!(
+                                "[DETECTION] ignored human event outside saved area; channel={}",
+                                event.channel
+                            );
+                            continue;
+                        };
+                        let screen_before = ui.screen;
+                        if let Some(sequence) = pager.detect_with_rectangle(
+                            event.channel as u8,
+                            now_ms,
+                            Some(rectangle),
+                        ) {
+                            ui.sync_alarms(&pager);
+                            ui.set_alarm_timestamp(sequence, timestamp.clone());
+                            let camera_name = ui
+                                .cameras()
+                                .get(event.channel as usize)
+                                .map(|camera| camera.name.clone())
+                                .unwrap_or_else(|| format!("Camera {}", event.channel + 1));
+                            let history_record = match (event_history.as_mut(), storage.as_ref()) {
+                                (Some(history), Some(storage)) => storage
+                                    .with_activity(&mut status_leds, || {
+                                        history.refresh_capacity(storage)?;
+                                        let history_id = history.record(
+                                            timestamp.clone(),
+                                            camera_name.clone(),
+                                            "Human".to_owned(),
+                                        )?;
+                                        if let Err(error) = history.refresh_capacity(storage) {
+                                            log::warn!("[STORAGE] post-event capacity refresh failed: {error}");
+                                        }
+                                        Ok(history_id)
+                                    }),
+                                _ => Err("SD history is unavailable".to_owned()),
+                            };
+                            let history_record = match history_record {
+                                Ok(history_id) => {
+                                    if let Some(history) = &event_history {
+                                        ui.retain_history_ids(&history.entry_ids());
+                                    }
+                                    ui.add_history_entry(HistoryEntry {
+                                        id: history_id,
+                                        camera_name,
+                                        timestamp: timestamp.clone(),
+                                        description: "Human".to_owned(),
+                                        snapshot_file: None,
+                                    });
+                                    Some((history_id, event_timestamp_ms(&event)))
+                                }
+                                Err(error) => {
+                                    log::error!(
+                                        "[HISTORY] event metadata could not be saved: {error}"
+                                    );
+                                    None
+                                }
+                            };
+                            if let Some((history_id, timestamp_ms)) = history_record {
+                                alarm_history_ids.insert(sequence, (history_id, timestamp_ms));
+                            }
+                            let snapshot_queued =
+                                alarm_snapshot_requests.as_ref().is_some_and(|sender| {
+                                    sender
+                                        .try_send((sequence, u32::from(event.channel) + 1))
+                                        .is_ok()
+                                });
+                            if !snapshot_queued {
+                                if let Some((history_id, _)) = alarm_history_ids.remove(&sequence) {
+                                    ui.set_history_snapshot_failed(history_id);
+                                }
+                                ui.set_alarm_snapshot(sequence, None);
+                                log::error!("[SNAPSHOT] alarm queue full or worker unavailable; sequence={sequence}");
+                            } else {
+                                log::info!(
+                                    "[SNAPSHOT] queued alarm={sequence} channel={}",
+                                    event.channel + 1
+                                );
+                            }
+                            log::info!(
+                                "[ALARM] created sequence={sequence} channel={} mode={:?}",
+                                event.channel,
+                                pager.mode
+                            );
+                            redraw = true;
+                            if screen_before != ui.screen {
+                                log::info!(
+                                    "[UI] screen {screen_before:?} -> {:?} (new alarm)",
+                                    ui.screen
+                                );
+                            }
+                        } else if pager.mode == pager_core::Mode::Disarmed {
+                            log::info!("[ALARM] detection ignored because mode is DISARMED");
+                        } else {
+                            log::warn!("[ALARM] alarm queue full; new detection dropped");
+                        }
+                    }
+                }
+            }
+        }
+
+        if demo_mode && !demo_alarm_fired && started_at.elapsed() >= demo_alarm_delay {
+            demo_alarm_fired = true;
+            if let Some((channel, rectangle)) = random_demo_detection(&ui) {
+                let timestamp_ms = clock::observed_unix_millis().unwrap_or(0);
+                let timestamp =
+                    clock::local_timestamp().unwrap_or_else(|| "Unknown time".to_owned());
+                log::info!(
+                    "[DEMO] firing synthetic human alarm inside saved area: channel={channel}, rect=[{},{},{},{}]",
+                    rectangle.left,
+                    rectangle.top,
+                    rectangle.right,
+                    rectangle.bottom
+                );
+                if let Some(sequence) =
+                    pager.detect_with_rectangle(channel, now_ms, Some(rectangle))
+                {
+                    ui.sync_alarms(&pager);
+                    ui.set_alarm_timestamp(sequence, timestamp.clone());
+                    let camera_name = ui
+                        .cameras()
+                        .get(channel as usize)
+                        .map(|camera| camera.name.clone())
+                        .unwrap_or_else(|| format!("Camera {}", channel + 1));
+                    let history_record = match (event_history.as_mut(), storage.as_ref()) {
+                        (Some(history), Some(storage)) => {
+                            storage.with_activity(&mut status_leds, || {
+                                history.refresh_capacity(storage)?;
+                                let history_id = history.record(
+                                    timestamp.clone(),
+                                    camera_name.clone(),
+                                    "Human".to_owned(),
+                                )?;
+                                if let Err(error) = history.refresh_capacity(storage) {
+                                    log::warn!(
+                                        "[STORAGE] post-demo capacity refresh failed: {error}"
+                                    );
+                                }
+                                Ok(history_id)
+                            })
+                        }
+                        _ => Err("SD history is unavailable".to_owned()),
+                    };
+                    match history_record {
+                        Ok(history_id) => {
+                            if let Some(history) = &event_history {
+                                ui.retain_history_ids(&history.entry_ids());
+                            }
+                            ui.add_history_entry(HistoryEntry {
+                                id: history_id,
+                                camera_name,
+                                timestamp: timestamp.clone(),
+                                description: "Human".to_owned(),
+                                snapshot_file: None,
+                            });
+                            alarm_history_ids.insert(sequence, (history_id, timestamp_ms));
+                        }
+                        Err(error) => {
+                            log::error!(
+                                "[HISTORY] demo event metadata could not be saved: {error}"
+                            );
+                        }
+                    }
+                    let queued = alarm_snapshot_requests.as_ref().is_some_and(|sender| {
+                        sender.try_send((sequence, u32::from(channel) + 1)).is_ok()
+                    });
+                    if !queued {
+                        if let Some((history_id, _)) = alarm_history_ids.remove(&sequence) {
+                            ui.set_history_snapshot_failed(history_id);
+                        }
+                        ui.set_alarm_snapshot(sequence, None);
+                        log::error!("[SNAPSHOT] demo alarm queue full or unavailable");
+                    }
+                    redraw = true;
+                    log::info!("[ALARM] demo alarm created sequence={sequence} channel={channel}");
+                } else {
+                    log::warn!(
+                        "[DEMO] synthetic alarm was rejected in mode {:?}",
+                        pager.mode
+                    );
+                }
+            } else {
+                log::warn!("[DEMO] no alarm: select at least one area cell in Area Settings");
+            }
+        }
+
+        if let Some(receiver) = camera_refresh.as_ref() {
+            match receiver.try_recv() {
+                Ok(Ok(mut cameras)) => {
+                    camera_refresh = None;
+                    let Some(config) = config.as_mut() else {
+                        ui.fail_camera_refresh();
+                        redraw = true;
+                        continue;
+                    };
+                    for camera in &mut cameras {
+                        if let Some(saved) = config
+                            .cameras
+                            .iter()
+                            .find(|saved| saved.camera_id == camera.name)
+                        {
+                            match saved.decode_mask() {
+                                Ok(mask) => camera.area_mask = mask,
+                                Err(_) => {
+                                    log::warn!("[CONFIG] invalid saved camera area mask; using an empty mask");
+                                }
+                            }
+                        }
+                    }
+                    let camera_settings = cameras
+                        .iter()
+                        .map(|camera| CameraSettings::identified(&camera.name, &camera.area_mask))
+                        .collect::<Result<Vec<_>, _>>();
+                    match camera_settings {
+                        Ok(camera_settings) => {
+                            let previous = std::mem::replace(&mut config.cameras, camera_settings);
+                            let save_result = storage
+                                .as_ref()
+                                .ok_or_else(|| "SD configuration is unavailable".to_owned())
+                                .and_then(|storage| storage.save_config(config, &mut status_leds));
+                            if let Err(error) = save_result {
+                                config.cameras = previous;
+                                ui.fail_camera_refresh();
+                                log::error!("[CAMERAS] refresh could not save config: {error}");
+                            } else {
+                                log::info!("[CAMERAS] refreshed and saved {} enabled camera(s); identifiers omitted", cameras.len());
+                                ui.set_cameras(
+                                    cameras
+                                        .into_iter()
+                                        .map(|camera| {
+                                            let mut area =
+                                                AreaCamera::new(camera.index, camera.name)
+                                                    .with_address(camera.address);
+                                            for (offset, selected) in
+                                                camera.area_mask.into_iter().enumerate()
+                                            {
+                                                area.mask[offset / AREA_COLUMNS]
+                                                    [offset % AREA_COLUMNS] = selected;
+                                            }
+                                            area
+                                        })
+                                        .collect(),
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            ui.fail_camera_refresh();
+                            log::error!("[CAMERAS] refresh returned an invalid area mask");
+                        }
+                    }
+                    redraw = true;
+                }
+                Ok(Err(error)) => {
+                    camera_refresh = None;
+                    ui.fail_camera_refresh();
+                    log::error!("[CAMERAS] refresh failed: {error}");
+                    redraw = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    camera_refresh = None;
+                    ui.fail_camera_refresh();
+                    log::error!("[CAMERAS] refresh worker stopped unexpectedly");
+                    redraw = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(receiver) = area_snapshot.as_ref() {
+            match receiver.try_recv() {
+                Ok((channel, Ok(image))) => {
+                    area_snapshot = None;
+                    ui.set_camera_image(channel, Some(image));
+                    log::info!("[SNAPSHOT] Area Settings image decoded for channel={channel}");
+                    redraw = true;
+                }
+                Ok((channel, Err(error))) => {
+                    area_snapshot = None;
+                    ui.set_camera_image(channel, None);
+                    log::error!(
+                        "[SNAPSHOT] Area Settings snapshot failed for channel={channel}: {error}"
+                    );
+                    redraw = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    area_snapshot = None;
+                    if let Some(camera) = ui.cameras().get(ui.selected_camera()) {
+                        ui.set_camera_image(camera.index, None);
+                    }
+                    log::error!("[SNAPSHOT] Area Settings worker stopped unexpectedly");
+                    redraw = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        let mut alarm_snapshot_worker_disconnected = false;
+        if let Some(receiver) = &alarm_snapshot_results {
+            loop {
+                match receiver.try_recv() {
+                    Ok((sequence, Ok((image, jpeg)))) => {
+                        if let Some((history_id, timestamp_ms)) =
+                            alarm_history_ids.remove(&sequence)
+                        {
+                            let result = match (event_history.as_mut(), storage.as_ref()) {
+                                (Some(history), Some(storage)) => storage.with_activity(
+                                    &mut status_leds,
+                                    || {
+                                        history.refresh_capacity(storage)?;
+                                        let file_name = history.record_snapshot(history_id, timestamp_ms, &jpeg)?;
+                                        if let Err(error) = history.refresh_capacity(storage) {
+                                            log::warn!("[STORAGE] post-snapshot capacity refresh failed: {error}");
+                                        }
+                                        Ok(file_name)
+                                    },
+                                ),
+                                _ => Err("SD history is unavailable".to_owned()),
+                            };
+                            if let Some(history) = &event_history {
+                                ui.retain_history_ids(&history.entry_ids());
+                            }
+                            match result {
+                                Ok(file_name) => {
+                                    ui.set_history_snapshot_file(history_id, file_name);
+                                    log::info!(
+                                        "[HISTORY] snapshot attached to event id={history_id}"
+                                    );
+                                }
+                                Err(error) => {
+                                    ui.set_history_snapshot_failed(history_id);
+                                    log::error!("[HISTORY] snapshot could not be saved: {error}");
+                                }
+                            }
+                        }
+                        ui.set_alarm_snapshot(sequence, Some(image));
+                        log::info!("[SNAPSHOT] alarm image decoded sequence={sequence}");
+                        redraw = true;
+                    }
+                    Ok((sequence, Err(error))) => {
+                        if let Some((history_id, _)) = alarm_history_ids.remove(&sequence) {
+                            ui.set_history_snapshot_failed(history_id);
+                        }
+                        ui.set_alarm_snapshot(sequence, None);
+                        log::error!(
+                            "[SNAPSHOT] alarm download failed sequence={sequence}: {error}"
+                        );
+                        redraw = true;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        log::error!("[SNAPSHOT] alarm download worker stopped unexpectedly");
+                        for (_, (history_id, _)) in alarm_history_ids.drain() {
+                            ui.set_history_snapshot_failed(history_id);
+                        }
+                        for alarm in &pager.alarms {
+                            ui.set_alarm_snapshot(alarm.sequence, None);
+                        }
+                        redraw = true;
+                        alarm_snapshot_worker_disconnected = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if alarm_snapshot_worker_disconnected {
+            alarm_snapshot_requests = None;
+            alarm_snapshot_results = None;
+        }
+
+        let sounding = pager.sounding();
+        if sounding != previous_sounding {
+            if let Some(audio) = &alarm_audio {
+                audio.set_sounding(sounding);
+            }
+            log::info!(
+                "[AUDIO] alarm sound {}",
+                if sounding { "started" } else { "stopped" }
+            );
+            previous_sounding = sounding;
+        }
+
+        if let Some((history_id, receiver)) = history_snapshot_receiver.as_ref() {
+            match receiver.try_recv() {
+                Ok(Ok(image)) => {
+                    if let Err(error) = status_leds.set_storage_activity(false) {
+                        log::error!("[LED] failed to end history read indication: {error}");
+                    }
+                    if ui.screen == pager_ui::Screen::History
+                        && ui
+                            .selected_history_entry()
+                            .is_some_and(|entry| entry.id == *history_id)
+                    {
+                        let file_name = ui
+                            .selected_history_entry()
+                            .and_then(|entry| entry.snapshot_file.clone())
+                            .unwrap_or_default();
+                        ui.set_history_snapshot(*history_id, file_name, image);
+                        redraw = true;
+                    }
+                    history_snapshot_receiver = None;
+                }
+                Ok(Err(error)) => {
+                    let _ = status_leds.set_storage_activity(false);
+                    ui.set_history_snapshot_failed(*history_id);
+                    log::error!("[HISTORY] saved snapshot could not be loaded: {error}");
+                    history_snapshot_receiver = None;
+                    redraw = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let _ = status_leds.set_storage_activity(false);
+                    ui.set_history_snapshot_failed(*history_id);
+                    history_snapshot_receiver = None;
+                    redraw = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if ui.screen != pager_ui::Screen::History {
+            history_snapshot_attempt = None;
+        } else if history_snapshot_receiver.is_none() {
+            let selected_snapshot = ui
+                .selected_history_entry()
+                .map(|entry| (entry.id, entry.snapshot_file.clone()));
+            if let Some((history_id, snapshot_file)) = selected_snapshot {
+                if history_snapshot_attempt != Some((history_id, snapshot_file.clone())) {
+                    history_snapshot_attempt = Some((history_id, snapshot_file.clone()));
+                    if let Some(file_name) = snapshot_file {
+                        match history::EventHistory::snapshot_path(&file_name) {
+                            Ok(path) => {
+                                ui.set_history_snapshot_loading(history_id);
+                                if let Err(error) = status_leds.set_storage_activity(true) {
+                                    log::error!(
+                                        "[LED] failed to show history read activity: {error}"
+                                    );
+                                }
+                                let (sender, receiver) = mpsc::sync_channel(1);
+                                let worker = thread::Builder::new()
+                                    .name("history-snapshot".to_owned())
+                                    .stack_size(16 * 1024)
+                                    .spawn(move || {
+                                        let result = std::fs::File::open(path)
+                                            .map_err(|_| "saved JPEG could not be read".to_owned())
+                                            .and_then(|file| {
+                                                pager_dahua::read_limited_bytes(
+                                                    file,
+                                                    MAX_SNAPSHOT_BYTES,
+                                                )
+                                                .map_err(|error| match error {
+                                                    pager_dahua::BoundedReadError::Read => {
+                                                        "saved JPEG read failed".to_owned()
+                                                    }
+                                                    pager_dahua::BoundedReadError::TooLarge => {
+                                                        "saved JPEG exceeds the device limit"
+                                                            .to_owned()
+                                                    }
+                                                    pager_dahua::BoundedReadError::InsufficientMemory => {
+                                                        "insufficient free PSRAM for saved JPEG"
+                                                            .to_owned()
+                                                    }
+                                                })
+                                            })
+                                            .and_then(|jpeg| decode_snapshot(&jpeg));
+                                        let _ = sender.send(result);
+                                    });
+                                if worker.is_ok() {
+                                    history_snapshot_receiver = Some((history_id, receiver));
+                                } else {
+                                    let _ = status_leds.set_storage_activity(false);
+                                    ui.set_history_snapshot_failed(history_id);
+                                }
+                                redraw = true;
+                            }
+                            Err(error) => {
+                                ui.set_history_snapshot_failed(history_id);
+                                log::error!("[HISTORY] invalid saved snapshot reference: {error}");
+                                redraw = true;
+                            }
+                        }
+                    } else if !ui.history_snapshot_pending(history_id) {
+                        ui.set_history_snapshot_failed(history_id);
+                    }
+                }
+            }
+        }
+
         for (button_index, button) in buttons.iter_mut().enumerate() {
             if button.poll() {
                 if button_index == 0 {
@@ -208,13 +993,39 @@ fn main() {
                     }
                 } else {
                     let physical_index = button_index - 1;
+                    let previous_screen = ui.screen;
+                    let previous_asleep = ui.is_asleep();
                     if let Some(action) = ui.press_action_button(physical_index, &mut pager) {
                         log::info!(
-                            "[INPUT] BTN{} action={action:?}; screen={:?}",
+                            "[INPUT] BTN{} action={action:?}; screen={previous_screen:?}->{:?}; asleep={previous_asleep}->{}",
                             physical_index + 1,
-                            ui.screen
+                            ui.screen,
+                            ui.is_asleep()
                         );
                         redraw = true;
+                        if action == Action::SaveSchedule {
+                            persist_schedule(
+                                &mut ui,
+                                &mut config,
+                                storage.as_ref(),
+                                &mut status_leds,
+                                &mut pager,
+                            );
+                            redraw = true;
+                        }
+                        if action == Action::SaveAreas {
+                            persist_areas(&mut ui, &mut config, storage.as_ref(), &mut status_leds);
+                            redraw = true;
+                        }
+                        if matches!(action, Action::OpenSelectedSetting | Action::OpenAreas)
+                            && ui.screen == pager_ui::Screen::AreaCameras
+                        {
+                            camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
+                            redraw = true;
+                        }
+                        if action == Action::SelectAreaCamera {
+                            area_snapshot = begin_area_snapshot(&mut ui, config.as_ref());
+                        }
                     } else {
                         log::info!(
                             "[INPUT] BTN{} has no action on screen={:?}",
@@ -226,9 +1037,40 @@ fn main() {
             }
         }
 
-        if let Err(error) = display.poll_touch() {
-            log::error!("[TOUCH] read failed: {error}");
-            return;
+        match display.poll_touch() {
+            Ok(position) => {
+                if let Some(event) = touch_tracker.poll(position) {
+                    let effect = touch_gesture.apply(event, &mut ui, &mut pager);
+                    match effect {
+                        TouchEffect::None => {}
+                        TouchEffect::Wake => {
+                            log::info!("[INPUT] touch woke LCD; screen={:?}", ui.screen);
+                            redraw = true;
+                        }
+                        TouchEffect::Redraw => {
+                            log::info!("[INPUT] touch {event:?}; screen={:?}", ui.screen);
+                            redraw = true;
+                        }
+                        TouchEffect::ScreenChanged { from, to } => {
+                            log::info!("[INPUT] touch changed screen {from:?} -> {to:?}");
+                            match (from, to) {
+                                (pager_ui::Screen::Settings, pager_ui::Screen::AreaCameras) => {
+                                    camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
+                                }
+                                (pager_ui::Screen::AreaCameras, pager_ui::Screen::AreaEditor) => {
+                                    area_snapshot = begin_area_snapshot(&mut ui, config.as_ref());
+                                }
+                                _ => {}
+                            }
+                            redraw = true;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                log::error!("[TOUCH] read failed: {error}");
+                return;
+            }
         }
 
         if last_axis_read.elapsed() >= std::time::Duration::from_millis(30) {
@@ -270,12 +1112,18 @@ fn main() {
             last_axis_read = std::time::Instant::now();
         }
 
+        if let Err(error) = status_leds.set_armed(pager.mode == pager_core::Mode::Armed) {
+            log::error!("[LED] failed to update armed status: {error}");
+            return;
+        }
+
         if redraw {
+            let time = clock::display_time();
             if let Err(error) = display.render_ui(
                 &ui,
                 &pager,
-                ConnectionStatus::NoConfig,
-                "--:--",
+                connection_status,
+                &time,
                 &mut tile_buffer,
                 &mut transfer_buffer,
             ) {
@@ -296,6 +1144,291 @@ fn main() {
         }
 
         esp_idf_svc::hal::delay::FreeRtos::delay_ms(10);
+    }
+}
+
+fn scheduled_mode_at(schedule: &ScheduleSettings, minute: u16) -> Option<pager_core::Mode> {
+    schedule.mode_at_minute(minute).map(|mode| match mode {
+        pager_dahua::ScheduledMode::Armed => pager_core::Mode::Armed,
+        pager_dahua::ScheduledMode::Disarmed => pager_core::Mode::Disarmed,
+    })
+}
+
+fn random_demo_detection(ui: &Ui) -> Option<(u8, Rectangle)> {
+    let candidates = (0..ui.cameras().len().min(6))
+        .flat_map(|camera| {
+            ui.selected_area_cells(camera as u8)
+                .into_iter()
+                .map(move |(row, col)| (camera as u8, row, col))
+        })
+        .collect::<Vec<_>>();
+    let entropy = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as usize;
+    let &(camera, row, col) = candidates.get(entropy % candidates.len().max(1))?;
+    let seed = entropy as u32 ^ (u32::from(camera) << 24) ^ (row as u32 * 65_537) ^ col as u32;
+    let rectangle = pager_ui::demo_rectangle_for_cell(row, col, seed)?;
+    ui.area_contains(camera, rectangle)
+        .then_some((camera, rectangle))
+}
+
+fn scheduled_transition_at(schedule: &ScheduleSettings, minute: u16) -> Option<pager_core::Mode> {
+    schedule
+        .transition_at_minute(minute)
+        .map(|mode| match mode {
+            pager_dahua::ScheduledMode::Armed => pager_core::Mode::Armed,
+            pager_dahua::ScheduledMode::Disarmed => pager_core::Mode::Disarmed,
+        })
+}
+
+fn persist_schedule(
+    ui: &mut Ui,
+    config: &mut Option<Config>,
+    storage: Option<&storage::Storage>,
+    leds: &mut leds::StatusLeds<'_>,
+    pager: &mut Pager,
+) {
+    if !ui.schedule_values_valid() {
+        ui.schedule_save_failed(true);
+        log::warn!("[CONFIG] schedule save rejected because the times are invalid");
+        return;
+    }
+    let (Some(storage), Some(config)) = (storage, config.as_mut()) else {
+        ui.schedule_save_failed(false);
+        log::error!("[CONFIG] schedule save failed; SD configuration is unavailable");
+        return;
+    };
+
+    let old_schedule = config.schedule.clone();
+    let (
+        auto_arm_enabled,
+        auto_arm_hour,
+        auto_arm_minute,
+        auto_disarm_enabled,
+        auto_disarm_hour,
+        auto_disarm_minute,
+    ) = ui.schedule_values();
+    config.schedule = ScheduleSettings {
+        auto_arm_enabled,
+        auto_arm_hour,
+        auto_arm_minute,
+        auto_disarm_enabled,
+        auto_disarm_hour,
+        auto_disarm_minute,
+    };
+    match storage.save_config(config, leds) {
+        Ok(()) => {
+            ui.schedule_save_completed();
+            log::info!("[CONFIG] schedule saved to SD");
+            if let Some((_, minute)) = clock::local_minute() {
+                if let Some(mode) = scheduled_mode_at(&config.schedule, minute) {
+                    if pager.mode != mode {
+                        log::info!(
+                            "[SCHEDULE] applying saved schedule: {:?} -> {:?}",
+                            pager.mode,
+                            mode
+                        );
+                        pager.set_mode(mode);
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            config.schedule = old_schedule;
+            ui.schedule_save_failed(false);
+            log::error!("[CONFIG] {error}");
+        }
+    }
+}
+
+fn configured_areas(config: &Option<Config>) -> Vec<AreaCamera> {
+    let Some(config) = config else {
+        return Vec::new();
+    };
+    config
+        .cameras
+        .iter()
+        .enumerate()
+        .filter_map(|(position, camera)| {
+            let mask = camera.decode_mask().ok()?;
+            let mut area = AreaCamera::new(position as u32 + 1, camera.camera_id.clone());
+            for (offset, selected) in mask.into_iter().enumerate() {
+                area.mask[offset / AREA_COLUMNS][offset % AREA_COLUMNS] = selected;
+            }
+            Some(area)
+        })
+        .collect()
+}
+
+fn spawn_camera_refresh(
+    config: NvrConfig,
+) -> Result<Receiver<Result<Vec<Camera>, String>>, String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("camera-refresh".to_owned())
+        .stack_size(16 * 1024)
+        .spawn(move || {
+            let result = nvr::fetch_cameras(&config);
+            let _ = sender.send(result);
+        })
+        .map_err(|_| "camera refresh thread could not start".to_owned())?;
+    Ok(receiver)
+}
+
+fn begin_camera_refresh(
+    ui: &mut Ui,
+    config: Option<&Config>,
+) -> Option<Receiver<Result<Vec<Camera>, String>>> {
+    ui.begin_camera_refresh();
+    match config.map(|config| config.nvr.clone()) {
+        Some(nvr_config) => match spawn_camera_refresh(nvr_config) {
+            Ok(receiver) => Some(receiver),
+            Err(error) => {
+                ui.fail_camera_refresh();
+                log::error!("[CAMERAS] could not start refresh: {error}");
+                None
+            }
+        },
+        None => {
+            ui.fail_camera_refresh();
+            None
+        }
+    }
+}
+
+fn begin_area_snapshot(
+    ui: &mut Ui,
+    config: Option<&Config>,
+) -> Option<Receiver<(u32, Result<Vec<Rgb565>, String>)>> {
+    let channel = ui
+        .cameras()
+        .get(ui.selected_camera())
+        .map(|camera| camera.index)?;
+    match config.and_then(|config| spawn_area_snapshot(config.nvr.clone(), channel).ok()) {
+        Some(receiver) => Some(receiver),
+        None => {
+            ui.set_camera_image(channel, None);
+            log::error!("[SNAPSHOT] could not start Area Settings download");
+            None
+        }
+    }
+}
+
+fn spawn_area_snapshot(
+    config: NvrConfig,
+    channel: u32,
+) -> Result<Receiver<(u32, Result<Vec<Rgb565>, String>)>, String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("area-snapshot".to_owned())
+        .stack_size(16 * 1024)
+        .spawn(move || {
+            let result =
+                nvr::fetch_snapshot(&config, channel).and_then(|jpeg| decode_snapshot(&jpeg));
+            let _ = sender.send((channel, result));
+        })
+        .map_err(|_| "snapshot worker could not start".to_owned())?;
+    Ok(receiver)
+}
+
+fn spawn_alarm_snapshot_worker(
+    config: NvrConfig,
+) -> Result<
+    (
+        SyncSender<(u64, u32)>,
+        Receiver<(u64, Result<(Vec<Rgb565>, Vec<u8>), String>)>,
+    ),
+    String,
+> {
+    let (request_sender, request_receiver) = mpsc::sync_channel::<(u64, u32)>(8);
+    let (result_sender, result_receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("alarm-snapshot".to_owned())
+        .stack_size(16 * 1024)
+        .spawn(move || {
+            while let Ok((sequence, channel)) = request_receiver.recv() {
+                let result = nvr::fetch_snapshot(&config, channel)
+                    .and_then(|jpeg| decode_snapshot(&jpeg).map(|image| (image, jpeg)));
+                if result_sender.send((sequence, result)).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|_| "alarm snapshot worker could not start".to_owned())?;
+    Ok((request_sender, result_receiver))
+}
+
+fn event_timestamp_ms(event: &pager_dahua::Event) -> u64 {
+    pager_dahua::event_timestamp_utc_ms(event)
+        .or_else(|| {
+            event
+                .data
+                .get("LocaleTime")
+                .and_then(serde_json::Value::as_str)
+                .and_then(clock::parse_local_timestamp_ms)
+        })
+        .or_else(clock::observed_unix_millis)
+        .unwrap_or(0)
+}
+
+fn decode_snapshot(jpeg: &[u8]) -> Result<Vec<Rgb565>, String> {
+    let (decoded, width, height) = pager_ui::decode_jpeg_scaled_rgb24(
+        jpeg,
+        AREA_IMAGE_WIDTH as u16,
+        AREA_IMAGE_HEIGHT as u16,
+        2 * 1024 * 1024,
+    )
+    .ok_or_else(|| "snapshot JPEG could not be decoded at LCD scale".to_owned())?;
+    resize_rgb24_to_rgb565(
+        &decoded,
+        usize::from(width),
+        usize::from(height),
+        AREA_IMAGE_WIDTH as usize,
+        AREA_IMAGE_HEIGHT as usize,
+    )
+    .filter(|pixels| pixels.len() == (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize)
+    .ok_or_else(|| "snapshot JPEG pixel buffer has invalid dimensions".to_owned())
+}
+
+fn persist_areas(
+    ui: &mut Ui,
+    config: &mut Option<Config>,
+    storage: Option<&storage::Storage>,
+    leds: &mut leds::StatusLeds<'_>,
+) {
+    let (Some(storage), Some(config)) = (storage, config.as_mut()) else {
+        ui.save_failed();
+        log::error!("[CONFIG] area save failed; SD configuration is unavailable");
+        return;
+    };
+    let updated = ui
+        .cameras()
+        .iter()
+        .map(|camera| {
+            let mask = camera.mask.iter().flatten().copied().collect::<Vec<_>>();
+            CameraSettings::identified(&camera.name, &mask)
+        })
+        .collect::<Result<Vec<_>, _>>();
+    let Ok(updated) = updated else {
+        ui.save_failed();
+        log::error!("[CONFIG] area save failed; a camera mask was invalid");
+        return;
+    };
+    let previous = std::mem::replace(&mut config.cameras, updated);
+    match storage.save_config(config, leds) {
+        Ok(()) => {
+            ui.save_completed();
+            log::info!(
+                "[CONFIG] saved area masks for {} camera(s)",
+                config.cameras.len()
+            );
+        }
+        Err(error) => {
+            config.cameras = previous;
+            ui.save_failed();
+            log::error!("[CONFIG] {error}");
+        }
     }
 }
 
