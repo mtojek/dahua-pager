@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
 
       - name: Install ESP32-S3 Rust toolchain
-        uses: esp-rs/xtensa-toolchain@v1
+        uses: esp-rs/xtensa-toolchain@v1.5
         with:
           default: true
           buildtargets: esp32s3
