@@ -16,6 +16,11 @@ opt-level = "s"
 debug = true    # Symbols are nice, and they don't increase the size on Flash
 opt-level = "z"
 
+# Keep the firmware size optimization, but compile the JPEG hot path for speed.
+[profile.dev.package.jpeg-decoder]
+opt-level = 3
+codegen-units = 1
+
 [dependencies]
 log = "0.4"
 digest_auth = "0.3.1"

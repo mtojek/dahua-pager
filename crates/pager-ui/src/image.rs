@@ -51,12 +51,16 @@ pub fn resize_rgb24_to_rgb565(
         return None;
     }
 
+    // Source X is identical for every output row. Precompute the nearest
+    // samples once instead of performing an integer divide for every pixel.
+    let source_xs = (0..target_width)
+        .map(|x| x * source_width / target_width)
+        .collect::<Vec<_>>();
     let mut output = Vec::with_capacity(target_pixels);
     for y in 0..target_height {
-        let source_y = y * source_height / target_height;
-        for x in 0..target_width {
-            let source_x = x * source_width / target_width;
-            let offset = (source_y * source_width + source_x) * 3;
+        let source_row = (y * source_height / target_height) * source_width * 3;
+        for &source_x in &source_xs {
+            let offset = source_row + source_x * 3;
             output.push(Rgb565::new(
                 source[offset] >> 3,
                 source[offset + 1] >> 2,

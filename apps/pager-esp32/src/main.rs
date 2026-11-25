@@ -1535,6 +1535,7 @@ fn event_timestamp_ms(event: &pager_dahua::Event) -> u64 {
 }
 
 fn decode_snapshot(jpeg: &[u8]) -> Result<Vec<Rgb565>, String> {
+    let raster_started = std::time::Instant::now();
     let (decoded, width, height) = pager_ui::decode_jpeg_scaled_rgb24(
         jpeg,
         AREA_IMAGE_WIDTH as u16,
@@ -1542,7 +1543,15 @@ fn decode_snapshot(jpeg: &[u8]) -> Result<Vec<Rgb565>, String> {
         2 * 1024 * 1024,
     )
     .ok_or_else(|| "snapshot JPEG could not be decoded at LCD scale".to_owned())?;
-    resize_rgb24_to_rgb565(
+    log::info!(
+        "[SNAPSHOT] JPEG raster decode complete dimensions={}x{} elapsed_ms={}",
+        width,
+        height,
+        raster_started.elapsed().as_millis()
+    );
+
+    let conversion_started = std::time::Instant::now();
+    let pixels = resize_rgb24_to_rgb565(
         &decoded,
         usize::from(width),
         usize::from(height),
@@ -1550,7 +1559,13 @@ fn decode_snapshot(jpeg: &[u8]) -> Result<Vec<Rgb565>, String> {
         AREA_IMAGE_HEIGHT as usize,
     )
     .filter(|pixels| pixels.len() == (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize)
-    .ok_or_else(|| "snapshot JPEG pixel buffer has invalid dimensions".to_owned())
+    .ok_or_else(|| "snapshot JPEG pixel buffer has invalid dimensions".to_owned())?;
+    log::info!(
+        "[SNAPSHOT] RGB565 conversion complete pixels={} elapsed_ms={}",
+        pixels.len(),
+        conversion_started.elapsed().as_millis()
+    );
+    Ok(pixels)
 }
 
 fn persist_areas(

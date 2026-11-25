@@ -40,7 +40,11 @@ pub const MAX_COMPONENTS: usize = 4;
 #[cfg(target_os = "espidf")]
 fn cooperate_with_idle_task() {
     static DECODED_BLOCKS: AtomicU32 = AtomicU32::new(0);
-    if DECODED_BLOCKS.fetch_add(1, Ordering::Relaxed) & 0xff == 0 {
+    // Yield every 4096 entropy blocks instead of every 256. A 4K snapshot has
+    // hundreds of thousands of blocks, so one FreeRTOS tick per 256 blocks
+    // added several seconds to decoding. This interval still yields regularly
+    // enough for IDLE0 to reset the task watchdog.
+    if DECODED_BLOCKS.fetch_add(1, Ordering::Relaxed) & 0xfff == 0 {
         // std::thread::sleep uses a short busy wait on this ESP-IDF target.
         // Block the FreeRTOS task so IDLE0 can run and service its watchdog.
         freertos::delay_one_tick();
