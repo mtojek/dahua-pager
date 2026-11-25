@@ -39,6 +39,9 @@ pub fn demo_rectangle_for_cell(row: usize, col: usize, seed: u32) -> Option<page
 }
 pub const AREA_IMAGE_WIDTH: u32 = 448;
 pub const AREA_IMAGE_HEIGHT: u32 = 252;
+pub const AREA_CELL_WIDTH: usize = AREA_IMAGE_WIDTH as usize / AREA_COLUMNS;
+pub const AREA_CELL_BUFFER_PIXELS: usize =
+    AREA_CELL_WIDTH * (AREA_IMAGE_HEIGHT as usize).div_ceil(AREA_ROWS);
 const HISTORY_LIMIT: usize = 1000;
 
 const BACKGROUND: Rgb565 = Rgb565::new(1, 3, 2);
@@ -142,6 +145,13 @@ pub struct AreaCamera {
     pub image: Option<Vec<Rgb565>>,
     pub snapshot_loading: bool,
     pub snapshot_error: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AreaEditorVisualState {
+    pub camera_index: u32,
+    pub mask: [[bool; AREA_COLUMNS]; AREA_ROWS],
+    pub cursor: (usize, usize),
 }
 
 impl AreaCamera {
@@ -803,6 +813,39 @@ impl Ui {
             .collect()
     }
 
+    /// Snapshot the area editor's fast-changing visual state for partial LCD updates.
+    pub fn area_editor_visual_state(&self) -> Option<AreaEditorVisualState> {
+        if !self.area_editor_snapshot_ready() {
+            return None;
+        }
+        let camera = &self.cameras[self.selected_camera];
+        Some(AreaEditorVisualState {
+            camera_index: camera.index,
+            mask: camera.mask,
+            cursor: self.area_cursor,
+        })
+    }
+
+    /// Fill a compact RGB565 buffer with one currently rendered grid cell.
+    /// The output is tightly packed using `AREA_CELL_WIDTH` as its row stride.
+    pub fn render_area_editor_cell_pixels(
+        &self,
+        row: usize,
+        col: usize,
+        output: &mut [Rgb565; AREA_CELL_BUFFER_PIXELS],
+    ) -> Option<(usize, usize)> {
+        if !self.area_editor_snapshot_ready() || row >= AREA_ROWS || col >= AREA_COLUMNS {
+            return None;
+        }
+        fill_area_cell_pixels(
+            &self.cameras[self.selected_camera],
+            self.area_cursor,
+            row,
+            col,
+            output,
+        )
+    }
+
     pub fn set_cameras(&mut self, cameras: Vec<AreaCamera>) {
         self.detection_masks = cameras.iter().map(|camera| camera.mask).collect();
         self.cameras = cameras;
@@ -1417,6 +1460,57 @@ fn render_area_cameras<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+fn fill_area_cell_pixels(
+    camera: &AreaCamera,
+    area_cursor: (usize, usize),
+    row: usize,
+    col: usize,
+    output: &mut [Rgb565; AREA_CELL_BUFFER_PIXELS],
+) -> Option<(usize, usize)> {
+    if row >= AREA_ROWS || col >= AREA_COLUMNS {
+        return None;
+    }
+    let image = camera.image.as_ref()?;
+    let image_width = AREA_IMAGE_WIDTH as usize;
+    let image_height = AREA_IMAGE_HEIGHT as usize;
+    if image.len() != image_width * image_height {
+        return None;
+    }
+
+    let left = col * image_width / AREA_COLUMNS;
+    let right = (col + 1) * image_width / AREA_COLUMNS;
+    let top = row * image_height / AREA_ROWS;
+    let bottom = (row + 1) * image_height / AREA_ROWS;
+    let width = right - left;
+    let height = bottom - top;
+    let selected = camera.mask[row][col];
+    let is_cursor = area_cursor == (row, col);
+    let grid = Rgb565::new(16, 32, 16);
+
+    for y in 0..height {
+        for x in 0..width {
+            let source = image[(top + y) * image_width + left + x];
+            let mut color = if selected {
+                Rgb565::new(
+                    ((source.r() as u16 * 55 + 31 * 45) / 100) as u8,
+                    ((source.g() as u16 * 55) / 100) as u8,
+                    ((source.b() as u16 * 55) / 100) as u8,
+                )
+            } else {
+                source
+            };
+            if (col > 0 && x == 0) || (row > 0 && y == 0) {
+                color = grid;
+            }
+            if is_cursor && (x == 0 || x + 1 == width || y == 0 || y + 1 == height) {
+                color = SELECTION_BORDER;
+            }
+            output[y * AREA_CELL_WIDTH + x] = color;
+        }
+    }
+    Some((width, height))
+}
+
 fn render_area_editor<D: DrawTarget<Color = Rgb565>>(
     display: &mut D,
     camera: &AreaCamera,
@@ -1426,46 +1520,31 @@ fn render_area_editor<D: DrawTarget<Color = Rgb565>>(
     const LEFT: i32 = 16;
     const TOP: i32 = 34;
     if let Some(image) = camera.image.as_ref() {
-        for y in 0..AREA_IMAGE_HEIGHT as usize {
-            for x in 0..AREA_IMAGE_WIDTH as usize {
-                let row = y * AREA_ROWS / AREA_IMAGE_HEIGHT as usize;
-                let col = x * AREA_COLUMNS / AREA_IMAGE_WIDTH as usize;
-                let source = image[y * AREA_IMAGE_WIDTH as usize + x];
-                let color = if camera.mask[row][col] {
-                    Rgb565::new(
-                        ((source.r() as u16 * 55 + 31 * 45) / 100) as u8,
-                        ((source.g() as u16 * 55) / 100) as u8,
-                        ((source.b() as u16 * 55) / 100) as u8,
-                    )
-                } else {
-                    source
+        if image.len() != AREA_IMAGE_WIDTH as usize * AREA_IMAGE_HEIGHT as usize {
+            return Ok(());
+        }
+        let mut cell_buffer = [Rgb565::BLACK; AREA_CELL_BUFFER_PIXELS];
+        for row in 0..AREA_ROWS {
+            for col in 0..AREA_COLUMNS {
+                let Some((width, height)) =
+                    fill_area_cell_pixels(camera, area_cursor, row, col, &mut cell_buffer)
+                else {
+                    return Ok(());
                 };
-                Pixel(Point::new(LEFT + x as i32, TOP + y as i32), color).draw(display)?;
+                for y in 0..height {
+                    for x in 0..width {
+                        Pixel(
+                            Point::new(
+                                LEFT + (col * AREA_IMAGE_WIDTH as usize / AREA_COLUMNS + x) as i32,
+                                TOP + (row * AREA_IMAGE_HEIGHT as usize / AREA_ROWS + y) as i32,
+                            ),
+                            cell_buffer[y * AREA_CELL_WIDTH + x],
+                        )
+                        .draw(display)?;
+                    }
+                }
             }
         }
-        for col in 1..AREA_COLUMNS {
-            let x = LEFT + col as i32 * AREA_IMAGE_WIDTH as i32 / AREA_COLUMNS as i32;
-            Rectangle::new(Point::new(x, TOP), Size::new(1, AREA_IMAGE_HEIGHT))
-                .into_styled(PrimitiveStyle::with_fill(Rgb565::new(16, 32, 16)))
-                .draw(display)?;
-        }
-        for row in 1..AREA_ROWS {
-            let y = TOP + row as i32 * AREA_IMAGE_HEIGHT as i32 / AREA_ROWS as i32;
-            Rectangle::new(Point::new(LEFT, y), Size::new(AREA_IMAGE_WIDTH, 1))
-                .into_styled(PrimitiveStyle::with_fill(Rgb565::new(16, 32, 16)))
-                .draw(display)?;
-        }
-        let (cursor_row, cursor_col) = area_cursor;
-        let cursor_left = LEFT + cursor_col as i32 * AREA_IMAGE_WIDTH as i32 / AREA_COLUMNS as i32;
-        let cursor_top = TOP + cursor_row as i32 * AREA_IMAGE_HEIGHT as i32 / AREA_ROWS as i32;
-        let cursor_width = AREA_IMAGE_WIDTH / AREA_COLUMNS as u32;
-        let cursor_height = AREA_IMAGE_HEIGHT / AREA_ROWS as u32;
-        Rectangle::new(
-            Point::new(cursor_left, cursor_top),
-            Size::new(cursor_width, cursor_height),
-        )
-        .into_styled(PrimitiveStyle::with_stroke(SELECTION_BORDER, 2))
-        .draw(display)?;
     } else {
         let message = if camera.snapshot_loading {
             "Loading snapshot..."
@@ -1958,6 +2037,54 @@ mod tests {
                 self.0[p.y as usize * 480 + p.x as usize] = c;
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn area_editor_cell_buffer_matches_full_frame_for_changed_cells() {
+        let mut image = Vec::with_capacity((AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize);
+        for y in 0..AREA_IMAGE_HEIGHT {
+            for x in 0..AREA_IMAGE_WIDTH {
+                image.push(Rgb565::new(
+                    (x % 32) as u8,
+                    (y % 64) as u8,
+                    ((x + y) % 32) as u8,
+                ));
+            }
+        }
+        let mut camera = AreaCamera::new(1, "Backyard");
+        camera.image = Some(image);
+        camera.mask[0][0] = true;
+        camera.mask[3][7] = true;
+        camera.mask[AREA_ROWS - 1][AREA_COLUMNS - 1] = true;
+
+        let mut ui = Ui {
+            screen: Screen::AreaEditor,
+            ..Ui::default()
+        };
+        ui.set_cameras(vec![camera]);
+        ui.area_cursor = (3, 7);
+        let pager = Pager::default();
+        let mut full_frame = Canvas(vec![Rgb565::BLACK; 480 * 320]);
+        ui.render(&mut full_frame, &pager, ConnectionStatus::Online, "22:15")
+            .unwrap();
+
+        let mut cell_buffer = [Rgb565::BLACK; AREA_CELL_BUFFER_PIXELS];
+        for (row, col) in [(0, 0), (3, 7), (AREA_ROWS - 1, AREA_COLUMNS - 1)] {
+            let (width, height) = ui
+                .render_area_editor_cell_pixels(row, col, &mut cell_buffer)
+                .unwrap();
+            let left = 16 + col * AREA_IMAGE_WIDTH as usize / AREA_COLUMNS;
+            let top = 34 + row * AREA_IMAGE_HEIGHT as usize / AREA_ROWS;
+            for y in 0..height {
+                for x in 0..width {
+                    assert_eq!(
+                        cell_buffer[y * AREA_CELL_WIDTH + x],
+                        full_frame.0[(top + y) * 480 + left + x],
+                        "cell ({row}, {col}) differs at ({x}, {y})"
+                    );
+                }
+            }
         }
     }
 

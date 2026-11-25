@@ -13,8 +13,6 @@ pub const RENDER_TILE_PIXELS: usize = WIDTH as usize * RENDER_TILE_HEIGHT as usi
 pub struct Rgb565Tile<'a> {
     row_start: u32,
     pixels: &'a mut [Rgb565],
-    #[cfg(target_os = "espidf")]
-    pixels_since_yield: usize,
 }
 
 impl<'a> Rgb565Tile<'a> {
@@ -26,12 +24,7 @@ impl<'a> Rgb565Tile<'a> {
             return None;
         }
 
-        Some(Self {
-            row_start,
-            pixels,
-            #[cfg(target_os = "espidf")]
-            pixels_since_yield: 0,
-        })
+        Some(Self { row_start, pixels })
     }
 }
 
@@ -52,17 +45,6 @@ impl DrawTarget for Rgb565Tile<'_> {
         I: IntoIterator<Item = Pixel<Self::Color>>,
     {
         for Pixel(point, color) in pixels {
-            #[cfg(target_os = "espidf")]
-            {
-                self.pixels_since_yield += 1;
-                if self.pixels_since_yield >= 2048 {
-                    self.pixels_since_yield = 0;
-                    // Drawing a complex screen can keep the main task busy
-                    // long enough to starve IDLE0 and trip the task watchdog.
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-
             let x = point.x;
             let y = point.y;
             if x < 0

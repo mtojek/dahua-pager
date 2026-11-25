@@ -21,13 +21,29 @@ use std::io::Read;
 #[cfg(target_os = "espidf")]
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(target_os = "espidf")]
+#[allow(unsafe_code)]
+mod freertos {
+    unsafe extern "C" {
+        fn vTaskDelay(ticks_to_delay: u32);
+    }
+
+    pub fn delay_one_tick() {
+        // SAFETY: this helper runs in the JPEG worker task, not an ISR, and
+        // FreeRTOS accepts a one-tick delay for a running task.
+        unsafe { vTaskDelay(1) };
+    }
+}
+
 pub const MAX_COMPONENTS: usize = 4;
 
 #[cfg(target_os = "espidf")]
 fn cooperate_with_idle_task() {
     static DECODED_BLOCKS: AtomicU32 = AtomicU32::new(0);
-    if DECODED_BLOCKS.fetch_add(1, Ordering::Relaxed) & 0x0f == 0 {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    if DECODED_BLOCKS.fetch_add(1, Ordering::Relaxed) & 0xff == 0 {
+        // std::thread::sleep uses a short busy wait on this ESP-IDF target.
+        // Block the FreeRTOS task so IDLE0 can run and service its watchdog.
+        freertos::delay_one_tick();
     }
 }
 

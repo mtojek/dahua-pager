@@ -15,8 +15,8 @@ use pager_dahua::{
 };
 use pager_ui::{
     classify_joystick, resize_rgb24_to_rgb565, Action, AreaCamera, ConnectionStatus, HistoryEntry,
-    JoystickRepeater, TouchEffect, TouchGesture, TouchTracker, Ui, AREA_COLUMNS, AREA_IMAGE_HEIGHT,
-    AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
+    JoystickRepeater, TouchEffect, TouchEvent, TouchGesture, TouchTracker, Ui,
+    AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
 };
 use std::{
     collections::HashMap,
@@ -229,6 +229,7 @@ fn main() {
             .into_boxed_slice()
             .try_into()
             .expect("allocated buffer has the requested SPI transfer size");
+    let mut area_cell_buffer = [Rgb565::BLACK; AREA_CELL_BUFFER_PIXELS];
     if let Err(error) = display.render_ui(
         &ui,
         &pager,
@@ -975,6 +976,9 @@ fn main() {
             }
         }
 
+        let area_editor_before_input = ui.area_editor_visual_state();
+        let full_redraw_pending_before_input = redraw;
+
         for (button_index, button) in buttons.iter_mut().enumerate() {
             if button.poll() {
                 if button_index == 0 {
@@ -1048,7 +1052,11 @@ fn main() {
                             redraw = true;
                         }
                         TouchEffect::Redraw => {
-                            log::info!("[INPUT] touch {event:?}; screen={:?}", ui.screen);
+                            if !matches!(event, TouchEvent::Moved(_))
+                                || ui.screen != pager_ui::Screen::AreaEditor
+                            {
+                                log::info!("[INPUT] touch {event:?}; screen={:?}", ui.screen);
+                            }
                             redraw = true;
                         }
                         TouchEffect::ScreenChanged { from, to } => {
@@ -1115,6 +1123,30 @@ fn main() {
         if let Err(error) = status_leds.set_armed(pager.mode == pager_core::Mode::Armed) {
             log::error!("[LED] failed to update armed status: {error}");
             return;
+        }
+
+        if redraw && !full_redraw_pending_before_input {
+            if let (Some(previous), Some(current)) =
+                (area_editor_before_input, ui.area_editor_visual_state())
+            {
+                if previous.camera_index == current.camera_index {
+                    let area_update = display.render_area_editor_changes(
+                        &ui,
+                        &previous,
+                        &current,
+                        &mut area_cell_buffer,
+                        &mut transfer_buffer,
+                    );
+                    match area_update {
+                        Ok(true) => redraw = false,
+                        Ok(false) => {}
+                        Err(error) => {
+                            log::error!("[LCD] area cell refresh failed: {error}");
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
         if redraw {

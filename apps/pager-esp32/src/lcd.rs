@@ -14,7 +14,10 @@ use esp_idf_svc::{
     sys::EspError,
 };
 use pager_core::Pager;
-use pager_ui::{ConnectionStatus, Rgb565Tile, Ui, RENDER_TILE_HEIGHT, RENDER_TILE_PIXELS};
+use pager_ui::{
+    AreaEditorVisualState, ConnectionStatus, Rgb565Tile, Ui, AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS,
+    AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, AREA_ROWS, RENDER_TILE_HEIGHT, RENDER_TILE_PIXELS,
+};
 use std::sync::Arc;
 
 const WIDTH: usize = 480;
@@ -161,7 +164,7 @@ impl<'d> Lcd<'d> {
             .last_touch_log
             .is_none_or(|(last_x, last_y)| (x - last_x).abs() >= 8 || (y - last_y).abs() >= 8);
         if should_log {
-            log::info!(
+            log::debug!(
                 "[TOUCH] PRESSED raw_x={} raw_y={} -> screen_x={} screen_y={}",
                 raw_x,
                 raw_y,
@@ -200,6 +203,49 @@ impl<'d> Lcd<'d> {
         Ok(())
     }
 
+    /// Refresh only mask cells and cursor cells that changed during area editing.
+    pub fn render_area_editor_changes(
+        &mut self,
+        ui: &Ui,
+        previous: &AreaEditorVisualState,
+        current: &AreaEditorVisualState,
+        cell_buffer: &mut [Rgb565; AREA_CELL_BUFFER_PIXELS],
+        transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
+    ) -> Result<bool, EspError> {
+        if previous.camera_index != current.camera_index {
+            return Ok(false);
+        }
+
+        for row in 0..AREA_ROWS {
+            for col in 0..AREA_COLUMNS {
+                let cell = (row, col);
+                let mask_changed = previous.mask[row][col] != current.mask[row][col];
+                let cursor_changed = previous.cursor != current.cursor
+                    && (cell == previous.cursor || cell == current.cursor);
+                if !mask_changed && !cursor_changed {
+                    continue;
+                }
+
+                let Some((cell_width, cell_height)) =
+                    ui.render_area_editor_cell_pixels(row, col, cell_buffer)
+                else {
+                    return Ok(false);
+                };
+                let x = 16 + col * AREA_IMAGE_WIDTH as usize / AREA_COLUMNS;
+                let y = 34 + row * AREA_IMAGE_HEIGHT as usize / AREA_ROWS;
+                self.write_rgb565_rect(
+                    x,
+                    y,
+                    cell_width,
+                    cell_height,
+                    &cell_buffer[..cell_width * cell_height],
+                    transfer_buffer,
+                )?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Render the shared UI through a bounded row buffer instead of a full frame buffer.
     pub fn render_ui(
         &mut self,
@@ -226,6 +272,10 @@ impl<'d> Lcd<'d> {
                 }
             }
             self.write_rgb565_tile(row_start, tile_buffer, transfer_buffer)?;
+
+            // Let the FreeRTOS idle task run between CPU-heavy tile renders.
+            // `std::thread::sleep` may busy-wait for short delays on ESP-IDF.
+            FreeRtos::delay_ms(1);
         }
 
         // The panel can occasionally remain black after an awake redraw, so
@@ -338,6 +388,42 @@ impl<'d> Lcd<'d> {
                 self.spi.write(&transfer[..])?;
             }
             Ok(())
+        })();
+        let release_result = self.cs.set_high();
+        result?;
+        release_result?;
+        Ok(())
+    }
+
+    fn write_rgb565_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        pixels: &[Rgb565],
+        transfer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
+    ) -> Result<(), EspError> {
+        debug_assert_eq!(pixels.len(), width * height);
+        debug_assert!(pixels.len() * 3 <= transfer.len());
+        self.set_window(
+            x as u16,
+            y as u16,
+            (x + width - 1) as u16,
+            (y + height - 1) as u16,
+        )?;
+
+        for (index, pixel) in pixels.iter().enumerate() {
+            let offset = index * 3;
+            transfer[offset] = pixel.r() << 3;
+            transfer[offset + 1] = pixel.g() << 2;
+            transfer[offset + 2] = pixel.b() << 3;
+        }
+
+        self.cs.set_low()?;
+        let result = (|| {
+            self.dc.set_high()?;
+            self.spi.write(&transfer[..pixels.len() * 3])
         })();
         let release_result = self.cs.set_high();
         result?;

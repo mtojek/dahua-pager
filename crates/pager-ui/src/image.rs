@@ -1,27 +1,6 @@
 use embedded_graphics::pixelcolor::Rgb565;
 use std::io::Cursor;
 
-#[cfg(target_os = "espidf")]
-struct WatchdogFriendlyReader<R> {
-    inner: R,
-    bytes_since_yield: usize,
-}
-
-#[cfg(target_os = "espidf")]
-impl<R: std::io::Read> std::io::Read for WatchdogFriendlyReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let bytes_read = self.inner.read(buffer)?;
-        self.bytes_since_yield += bytes_read;
-        if self.bytes_since_yield >= 16 * 1024 {
-            self.bytes_since_yield = 0;
-            // 4K snapshots can keep the JPEG worker busy long enough to starve
-            // ESP-IDF's idle task watchdog. Yield briefly while consuming input.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        Ok(bytes_read)
-    }
-}
-
 /// Decode a JPEG at the smallest supported IDCT scale that still covers the
 /// requested size. This keeps 4K NVR snapshots bounded in memory on ESP32.
 pub fn decode_jpeg_scaled_rgb24(
@@ -33,12 +12,6 @@ pub fn decode_jpeg_scaled_rgb24(
     if requested_width == 0 || requested_height == 0 || max_decoding_buffer_size == 0 {
         return None;
     }
-    #[cfg(target_os = "espidf")]
-    let reader = WatchdogFriendlyReader {
-        inner: Cursor::new(jpeg),
-        bytes_since_yield: 0,
-    };
-    #[cfg(not(target_os = "espidf"))]
     let reader = Cursor::new(jpeg);
     let mut decoder = jpeg_decoder::Decoder::new(reader);
     decoder.set_max_decoding_buffer_size(max_decoding_buffer_size);

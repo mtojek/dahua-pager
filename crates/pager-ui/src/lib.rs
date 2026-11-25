@@ -8,9 +8,9 @@ pub use input::{
     classify_joystick,
 };
 pub use standby::{
-    AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, AREA_ROWS, Action, AreaCamera,
-    ConnectionStatus, HistoryEntry, Screen, Ui, demo_rectangle_for_cell,
-    reconcile_history_snapshots,
+    AREA_CELL_BUFFER_PIXELS, AREA_CELL_WIDTH, AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH,
+    AREA_ROWS, Action, AreaCamera, AreaEditorVisualState, ConnectionStatus, HistoryEntry, Screen,
+    Ui, demo_rectangle_for_cell, reconcile_history_snapshots,
 };
 pub use tile::{RENDER_TILE_HEIGHT, RENDER_TILE_PIXELS, Rgb565Tile};
 
