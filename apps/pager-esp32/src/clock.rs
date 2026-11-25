@@ -1,11 +1,10 @@
-//! Local wall clock for the display and schedule, maintained by SNTP or NVR time.
+//! Local wall clock for the display and schedule, maintained by Dahua or RTC time.
 
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-static SNTP_STARTED: AtomicBool = AtomicBool::new(false);
 static TIME_TRUSTED: AtomicBool = AtomicBool::new(false);
 const VALID_EPOCH_FLOOR: u64 = 1_577_836_800; // 2020-01-01 UTC
 
@@ -14,24 +13,6 @@ pub fn configure_local_timezone() {
         std::env::set_var("TZ", "CET-1CEST,M3.5.0/2,M10.5.0/3");
         esp_idf_svc::sys::tzset();
     }
-}
-
-pub fn start_sntp() {
-    if SNTP_STARTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    static SERVER: &[u8] = b"pool.ntp.org\0";
-    unsafe {
-        esp_idf_svc::sys::esp_sntp_setoperatingmode(
-            esp_idf_svc::sys::esp_sntp_operatingmode_t_ESP_SNTP_OPMODE_POLL,
-        );
-        esp_idf_svc::sys::esp_sntp_setservername(0, SERVER.as_ptr().cast());
-        esp_idf_svc::sys::sntp_set_sync_mode(
-            esp_idf_svc::sys::sntp_sync_mode_t_SNTP_SYNC_MODE_IMMED,
-        );
-        esp_idf_svc::sys::esp_sntp_init();
-    }
-    log::info!("[TIME] SNTP started; UTC will be converted to Central European local time");
 }
 
 pub fn set_utc_millis(timestamp_ms: u64, source: &str) -> bool {
@@ -68,18 +49,11 @@ pub fn observed_unix_millis() -> Option<u64> {
     (value.as_secs() >= VALID_EPOCH_FLOOR).then_some(value.as_millis() as u64)
 }
 
-pub fn poll_sntp_sync() {
-    if !TIME_TRUSTED.load(Ordering::Acquire)
-        && unsafe { esp_idf_svc::sys::sntp_get_sync_status() }
-            == esp_idf_svc::sys::sntp_sync_status_t_SNTP_SYNC_STATUS_COMPLETED
-    {
-        TIME_TRUSTED.store(true, Ordering::Release);
-        log::info!("[TIME] SNTP synchronized the system clock");
-    }
-}
-
 pub fn local_minute() -> Option<(i64, u16)> {
-    let seconds = unix_millis()? / 1_000;
+    // ESP-IDF may retain a valid RTC-backed system clock across a restart.
+    // Use it for schedule evaluation immediately when a valid RTC-backed clock
+    // is already present. A cold boot with no valid clock still returns None.
+    let seconds = observed_unix_millis()? / 1_000;
     let raw = seconds as esp_idf_svc::sys::time_t;
     let mut local = esp_idf_svc::sys::tm::default();
     if unsafe { esp_idf_svc::sys::localtime_r(&raw, &mut local) }.is_null() {

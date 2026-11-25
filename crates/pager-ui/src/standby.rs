@@ -1851,6 +1851,11 @@ mod tests {
         ui.screen = Screen::History;
         ui.sync_alarms(&pager);
         assert_eq!(ui.screen, Screen::Alarm);
+        assert!(pager.alarms.iter().all(|alarm| {
+            ui.alarm_presentation(alarm.sequence)
+                .unwrap()
+                .snapshot_loading
+        }));
         assert_eq!(ui.physical_actions()[2], Some(Action::Acknowledge));
         ui.apply(Action::Acknowledge, &mut pager);
         ui.sync_alarms(&pager);

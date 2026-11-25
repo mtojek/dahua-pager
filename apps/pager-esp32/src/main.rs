@@ -162,6 +162,33 @@ fn main() {
             None
         }
     };
+    clock::configure_local_timezone();
+    if let Some(config) = config.as_ref() {
+        let auto_schedule_enabled =
+            config.schedule.auto_arm_enabled || config.schedule.auto_disarm_enabled;
+        if auto_schedule_enabled {
+            if let Some((_, minute)) = clock::local_minute() {
+                if let Some(mode) = scheduled_mode_at(&config.schedule, minute) {
+                    if pager.mode != mode {
+                        log::info!(
+                            "[SCHEDULE] startup mode {:?} -> {:?} from the system clock",
+                            pager.mode,
+                            mode
+                        );
+                        pager.set_mode(mode);
+                        if let Err(error) = status_leds.set_armed(mode == pager_core::Mode::Armed) {
+                            log::error!("[LED] failed to apply startup schedule mode: {error}");
+                            return;
+                        }
+                    }
+                }
+            } else {
+                log::warn!(
+                    "[SCHEDULE] automatic schedule is enabled; waiting for a valid clock source"
+                );
+            }
+        }
+    }
     let mut connection_status = match config.as_ref() {
         Some(config) if config.esp32.wifi.is_some() => ConnectionStatus::WifiConnecting,
         Some(_) => ConnectionStatus::ConfigError,
@@ -321,6 +348,32 @@ fn main() {
         pager.tick(now_ms);
         let mut redraw = connection_status != previous_connection_status;
         previous_connection_status = connection_status;
+
+        // Keep ACK and wake input responsive while NVR, SD, and snapshot work
+        // is being serviced later in the loop.
+        if ui.screen == pager_ui::Screen::Alarm {
+            for (button_index, button) in buttons.iter_mut().enumerate().skip(1) {
+                if button.poll() {
+                    if let Some(action) = ui.press_action_button(button_index - 1, &mut pager) {
+                        log::info!(
+                            "[INPUT] BTN{} action={action:?}; screen=Alarm->{:?}",
+                            button_index,
+                            ui.screen
+                        );
+                        if action == Action::Acknowledge {
+                            if let Some(audio) = &alarm_audio {
+                                audio.set_sounding(false);
+                            }
+                            previous_sounding = false;
+                            log::info!("[ALARM] acknowledged all alarms received so far");
+                        }
+                        redraw = true;
+                    }
+                    break;
+                }
+            }
+        }
+
         if let Some(wifi) = &mut wifi {
             if let Some(status) = wifi.poll() {
                 if connection_status != status {
@@ -335,11 +388,6 @@ fn main() {
                 }
             }
         }
-        if wifi.as_ref().is_some_and(wifi::WifiConnection::is_online) {
-            clock::start_sntp();
-            clock::poll_sntp_sync();
-        }
-
         if let Some((day, minute)) = clock::local_minute() {
             let minute_key = day.saturating_mul(1_440) + i64::from(minute);
             if last_schedule_minute != Some(minute_key) {
@@ -433,7 +481,7 @@ fn main() {
                             event.channel
                         );
                         // The NVR's event timestamps are also a clock source when
-                        // the device has no internet access for SNTP. Do this for
+                        // the device has no internet access. Do this for
                         // ordinary motion events too; waiting for a valid human
                         // alarm could leave the schedule disabled indefinitely.
                         let nvr_timestamp_ms =
@@ -450,12 +498,6 @@ fn main() {
                             })
                         {
                             redraw = true;
-                        }
-                        if demo_mode && event.code == "SmartMotionHuman" {
-                            log::info!(
-                                "[DEMO] suppressing live human event while demo_mode is enabled"
-                            );
-                            continue;
                         }
                         let Some((rectangles, timestamp)) = pager_dahua::human_detection(&event)
                         else {
@@ -506,6 +548,23 @@ fn main() {
                         ) {
                             ui.sync_alarms(&pager);
                             ui.set_alarm_timestamp(sequence, timestamp.clone());
+                            let sounding = pager.sounding();
+                            if sounding != previous_sounding {
+                                if let Some(audio) = &alarm_audio {
+                                    audio.set_sounding(sounding);
+                                }
+                                log::info!(
+                                    "[AUDIO] alarm sound {}",
+                                    if sounding { "started" } else { "stopped" }
+                                );
+                                previous_sounding = sounding;
+                            }
+                            log::info!(
+                                "[ALARM] created from SmartMotionHuman Start sequence={sequence} channel={} mode={:?}",
+                                event.channel + 1,
+                                pager.mode
+                            );
+                            redraw = true;
                             let camera_name = ui
                                 .cameras()
                                 .get(event.channel as usize)
@@ -569,18 +628,13 @@ fn main() {
                                     event.channel + 1
                                 );
                             }
-                            log::info!(
-                                "[ALARM] created sequence={sequence} channel={} mode={:?}",
-                                event.channel,
-                                pager.mode
-                            );
-                            redraw = true;
                             if screen_before != ui.screen {
                                 log::info!(
                                     "[UI] screen {screen_before:?} -> {:?} (new alarm)",
                                     ui.screen
                                 );
                             }
+                            break;
                         } else if pager.mode == pager_core::Mode::Disarmed {
                             log::info!("[ALARM] detection ignored because mode is DISARMED");
                         } else {
@@ -931,6 +985,10 @@ fn main() {
                                     .name("history-snapshot".to_owned())
                                     .stack_size(16 * 1024)
                                     .spawn(move || {
+                                        let read_started = std::time::Instant::now();
+                                        log::info!(
+                                            "[SNAPSHOT] history JPEG read started id={history_id}"
+                                        );
                                         let result = std::fs::File::open(path)
                                             .map_err(|_| "saved JPEG could not be read".to_owned())
                                             .and_then(|file| {
@@ -952,7 +1010,30 @@ fn main() {
                                                     }
                                                 })
                                             })
-                                            .and_then(|jpeg| decode_snapshot(&jpeg));
+                                            .and_then(|jpeg| {
+                                                log::info!(
+                                                    "[SNAPSHOT] history JPEG read complete id={history_id} bytes={} elapsed_ms={}",
+                                                    jpeg.len(),
+                                                    read_started.elapsed().as_millis()
+                                                );
+                                                let decode_started = std::time::Instant::now();
+                                                log::info!(
+                                                    "[SNAPSHOT] JPEG decode started source=history id={history_id}"
+                                                );
+                                                let result = decode_snapshot(&jpeg);
+                                                match &result {
+                                                    Ok(image) => log::info!(
+                                                        "[SNAPSHOT] JPEG decode complete source=history id={history_id} pixels={} elapsed_ms={}",
+                                                        image.len(),
+                                                        decode_started.elapsed().as_millis()
+                                                    ),
+                                                    Err(error) => log::warn!(
+                                                        "[SNAPSHOT] JPEG decode failed source=history id={history_id} elapsed_ms={} error={error}",
+                                                        decode_started.elapsed().as_millis()
+                                                    ),
+                                                }
+                                                result
+                                            });
                                         let _ = sender.send(result);
                                     });
                                 if worker.is_ok() {
@@ -1357,7 +1438,7 @@ fn spawn_area_snapshot(
         .stack_size(16 * 1024)
         .spawn(move || {
             let result =
-                nvr::fetch_snapshot(&config, channel).and_then(|jpeg| decode_snapshot(&jpeg));
+                fetch_and_decode_snapshot(&config, channel, "area").map(|(image, _jpeg)| image);
             let _ = sender.send((channel, result));
         })
         .map_err(|_| "snapshot worker could not start".to_owned())?;
@@ -1380,8 +1461,8 @@ fn spawn_alarm_snapshot_worker(
         .stack_size(16 * 1024)
         .spawn(move || {
             while let Ok((sequence, channel)) = request_receiver.recv() {
-                let result = nvr::fetch_snapshot(&config, channel)
-                    .and_then(|jpeg| decode_snapshot(&jpeg).map(|image| (image, jpeg)));
+                let result = fetch_and_decode_snapshot(&config, channel, "alarm");
+                let result = result.map(|(image, jpeg)| (image, jpeg));
                 if result_sender.send((sequence, result)).is_err() {
                     break;
                 }
@@ -1389,6 +1470,55 @@ fn spawn_alarm_snapshot_worker(
         })
         .map_err(|_| "alarm snapshot worker could not start".to_owned())?;
     Ok((request_sender, result_receiver))
+}
+
+fn fetch_and_decode_snapshot(
+    config: &NvrConfig,
+    channel: u32,
+    source: &str,
+) -> Result<(Vec<Rgb565>, Vec<u8>), String> {
+    let download_started = std::time::Instant::now();
+    log::info!("[SNAPSHOT] download started source={source} channel={channel}");
+    let jpeg = match nvr::fetch_snapshot(config, channel) {
+        Ok(jpeg) => {
+            log::info!(
+                "[SNAPSHOT] download complete source={source} channel={channel} bytes={} elapsed_ms={}",
+                jpeg.len(),
+                download_started.elapsed().as_millis()
+            );
+            jpeg
+        }
+        Err(error) => {
+            log::warn!(
+                "[SNAPSHOT] download failed source={source} channel={channel} elapsed_ms={} error={error}",
+                download_started.elapsed().as_millis()
+            );
+            return Err(error);
+        }
+    };
+
+    let decode_started = std::time::Instant::now();
+    log::info!(
+        "[SNAPSHOT] JPEG decode started source={source} channel={channel} bytes={}",
+        jpeg.len()
+    );
+    match decode_snapshot(&jpeg) {
+        Ok(image) => {
+            log::info!(
+                "[SNAPSHOT] JPEG decode complete source={source} channel={channel} pixels={} elapsed_ms={}",
+                image.len(),
+                decode_started.elapsed().as_millis()
+            );
+            Ok((image, jpeg))
+        }
+        Err(error) => {
+            log::warn!(
+                "[SNAPSHOT] JPEG decode failed source={source} channel={channel} elapsed_ms={} error={error}",
+                decode_started.elapsed().as_millis()
+            );
+            Err(error)
+        }
+    }
 }
 
 fn event_timestamp_ms(event: &pager_dahua::Event) -> u64 {
