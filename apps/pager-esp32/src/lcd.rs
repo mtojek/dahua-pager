@@ -246,6 +246,27 @@ impl<'d> Lcd<'d> {
         Ok(true)
     }
 
+    /// Write one already-decoded row of the alarm snapshot without repainting
+    /// the rest of the LCD.
+    pub fn render_snapshot_row(
+        &mut self,
+        row: usize,
+        pixels: &[Rgb565],
+        transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
+    ) -> Result<(), EspError> {
+        if pixels.len() != AREA_IMAGE_WIDTH as usize || row >= AREA_IMAGE_HEIGHT as usize {
+            return Ok(());
+        }
+        self.write_rgb565_rect(
+            16,
+            36 + row,
+            AREA_IMAGE_WIDTH as usize,
+            1,
+            pixels,
+            transfer_buffer,
+        )
+    }
+
     /// Render the shared UI through a bounded row buffer instead of a full frame buffer.
     pub fn render_ui(
         &mut self,

@@ -18,10 +18,13 @@ shown in Alarm, and saved with their JPEG snapshots in History. History images
 are loaded from SD only when selected. The history cap is 90% of the card's
 FAT capacity. The MAX98357A alarm tone runs independently of the UI and stops
 when the alarm is acknowledged; button sounds remain disabled.
+Alarm JPEGs use Espressif's block decoder to send decoded rows to the LCD while
+the remaining image is still being decoded. Unsupported JPEGs fall back to the
+Rust decoder.
 
-The local clock is initialized from the NVR's HTTP Date header or SNTP. Schedule
-transitions use Central European local time and wait until one of those trusted
-time sources has synchronized the clock.
+The local clock is initialized from the NVR's HTTP Date header or event
+timestamps. Schedule transitions use Central European local time and wait until
+one of those trusted time sources has synchronized the clock.
 Hardware details and the implementation sequence are in
 [`docs/esp32-port-plan.md`](../../docs/esp32-port-plan.md).
 

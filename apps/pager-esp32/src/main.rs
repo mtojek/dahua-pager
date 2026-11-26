@@ -14,8 +14,9 @@ use pager_dahua::{
     Camera, CameraSettings, Config, NvrConfig, ScheduleSettings, MAX_SNAPSHOT_BYTES,
 };
 use pager_ui::{
-    classify_joystick, resize_rgb24_to_rgb565, Action, AreaCamera, ConnectionStatus, HistoryEntry,
-    JoystickRepeater, TouchEffect, TouchEvent, TouchGesture, TouchTracker, Ui,
+    classify_joystick, resize_rgb24_to_rgb565, resize_rgb565_le_block_row, Action, AreaCamera,
+    ConnectionStatus, HistoryEntry, JoystickRepeater, Rgb565BlockGeometry, TouchEffect, TouchEvent,
+    TouchGesture, TouchTracker, Ui,
     AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
 };
 use std::{
@@ -25,6 +26,136 @@ use std::{
 };
 
 const NVR_UPDATES_PER_LOOP: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotOwner {
+    Alarm(u64),
+    History(u64),
+}
+
+struct SnapshotRow {
+    owner: SnapshotOwner,
+    row: usize,
+    pixels: Vec<Rgb565>,
+    elapsed_ms: u128,
+}
+
+struct JpegBlockSink {
+    owner: SnapshotOwner,
+    sender: SyncSender<SnapshotRow>,
+    source_width: usize,
+    source_height: usize,
+    next_target_row: usize,
+    image: Vec<Rgb565>,
+    callback_error: Option<String>,
+    started_at: std::time::Instant,
+}
+
+type JpegBlockCallback = unsafe extern "C" fn(
+    pixels: *const u8,
+    length: usize,
+    width: u16,
+    height: u16,
+    y: u16,
+    context: *mut std::ffi::c_void,
+) -> bool;
+
+unsafe extern "C" {
+    fn pager_jpeg_decode_blocks(
+        jpeg: *const u8,
+        jpeg_length: usize,
+        callback: JpegBlockCallback,
+        context: *mut std::ffi::c_void,
+        image_width: *mut u16,
+        image_height: *mut u16,
+    ) -> i32;
+}
+
+unsafe extern "C" fn jpeg_block_ready(
+    pixels: *const u8,
+    length: usize,
+    width: u16,
+    height: u16,
+    y: u16,
+    context: *mut std::ffi::c_void,
+) -> bool {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if pixels.is_null() || context.is_null() {
+            return false;
+        }
+        // SAFETY: The C bridge passes a live output block and the pointer to the
+        // sink owned by the synchronous decode call. It invokes this callback
+        // serially before returning from each decode block.
+        let sink = unsafe { &mut *context.cast::<JpegBlockSink>() };
+        let block = unsafe { std::slice::from_raw_parts(pixels, length) };
+        if sink.source_width == 0 && sink.source_height == 0 {
+            sink.source_width = usize::from(width);
+            sink.source_height = usize::from(height);
+        }
+        let row_bytes = usize::from(width).saturating_mul(2);
+        if usize::from(width) != sink.source_width
+            || usize::from(height) != sink.source_height
+            || row_bytes == 0
+            || length % row_bytes != 0
+        {
+            sink.callback_error = Some("JPEG decoder returned an invalid block size".to_owned());
+            return false;
+        }
+        let block_height = length / row_bytes;
+        let block_top = usize::from(y);
+        let block_bottom = block_top.saturating_add(block_height);
+        let target_width = AREA_IMAGE_WIDTH as usize;
+        let target_height = AREA_IMAGE_HEIGHT as usize;
+
+        while sink.next_target_row < target_height {
+            let target_y = sink.next_target_row;
+            let source_y = target_y * sink.source_height / target_height;
+            if source_y >= block_bottom {
+                break;
+            }
+            sink.next_target_row += 1;
+            if source_y < block_top {
+                continue;
+            }
+
+            let output_row = match resize_rgb565_le_block_row(
+                block,
+                Rgb565BlockGeometry {
+                    source_width: sink.source_width,
+                    source_height: sink.source_height,
+                    block_y: block_top,
+                    block_height,
+                    target_width,
+                    target_height,
+                    target_y,
+                },
+            ) {
+                Some(row) if row.len() == target_width => row,
+                _ => {
+                    sink.callback_error = Some("JPEG RGB565 block resampling failed".to_owned());
+                    return false;
+                }
+            };
+            let image_offset = target_y * target_width;
+            sink.image[image_offset..image_offset + target_width].copy_from_slice(&output_row);
+            if sink
+                .sender
+                .send(SnapshotRow {
+                    owner: sink.owner,
+                    row: target_y,
+                    pixels: output_row,
+                    elapsed_ms: sink.started_at.elapsed().as_millis(),
+                })
+                .is_err()
+            {
+                sink.callback_error = Some("snapshot preview receiver disconnected".to_owned());
+                return false;
+            }
+        }
+        true
+    }));
+    result.unwrap_or_default()
+}
 
 fn main() {
     // Required so esp-idf-sys runtime patches are linked into the firmware.
@@ -292,19 +423,24 @@ fn main() {
     let mut previous_connection_status = status_displayed_before_network_start;
     let mut camera_refresh: Option<Receiver<Result<Vec<Camera>, String>>> = None;
     let mut area_snapshot: Option<Receiver<(u32, Result<Vec<Rgb565>, String>)>> = None;
-    let (mut alarm_snapshot_requests, mut alarm_snapshot_results) = match config.as_ref() {
+    let (
+        mut alarm_snapshot_requests,
+        mut alarm_snapshot_results,
+        alarm_snapshot_rows,
+    ) = match config.as_ref() {
         Some(config) => match spawn_alarm_snapshot_worker(config.nvr.clone()) {
-            Ok((requests, results)) => (Some(requests), Some(results)),
+            Ok((requests, results, rows)) => (Some(requests), Some(results), Some(rows)),
             Err(error) => {
                 log::error!("[SNAPSHOT] alarm worker could not start: {error}");
-                (None, None)
+                (None, None, None)
             }
         },
-        None => (None, None),
+        None => (None, None, None),
     };
     let mut alarm_history_ids = HashMap::<u64, (u64, u64)>::new();
     let mut history_snapshot_attempt = None::<(u64, Option<String>)>;
     let mut history_snapshot_receiver: Option<(u64, Receiver<Result<Vec<Rgb565>, String>>)> = None;
+    let mut history_snapshot_rows: Option<Receiver<SnapshotRow>> = None;
     let mut previous_sounding = false;
 
     let demo_mode = config.as_ref().is_some_and(|config| config.dev.demo_mode);
@@ -370,6 +506,76 @@ fn main() {
                         redraw = true;
                     }
                     break;
+                }
+            }
+        }
+
+        if let Some(receiver) = &alarm_snapshot_rows {
+            for _ in 0..8 {
+                match receiver.try_recv() {
+                    Ok(update) => {
+                        if let SnapshotOwner::Alarm(sequence) = update.owner {
+                            ui.set_alarm_snapshot_row(sequence, update.row, &update.pixels);
+                            if ui.screen == pager_ui::Screen::Alarm
+                                && pager
+                                    .alarms
+                                    .get(pager.selected)
+                                    .is_some_and(|alarm| alarm.sequence == sequence)
+                                && !ui.is_asleep()
+                            {
+                                if let Err(error) = display.render_snapshot_row(
+                                    update.row,
+                                    &update.pixels,
+                                    &mut transfer_buffer,
+                                ) {
+                                    log::error!("[LCD] streaming alarm row write failed: {error}");
+                                    return;
+                                }
+                                if update.row == 0 {
+                                    log::info!(
+                                        "[SNAPSHOT] first alarm LCD row drawn sequence={sequence} elapsed_ms={}",
+                                        update.elapsed_ms
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        if let Some(receiver) = &history_snapshot_rows {
+            for _ in 0..8 {
+                match receiver.try_recv() {
+                    Ok(update) => {
+                        if let SnapshotOwner::History(history_id) = update.owner {
+                            ui.set_history_snapshot_row(history_id, update.row, &update.pixels);
+                            if ui.screen == pager_ui::Screen::History
+                                && ui
+                                    .selected_history_entry()
+                                    .is_some_and(|entry| entry.id == history_id)
+                                && !ui.is_asleep()
+                            {
+                                if let Err(error) = display.render_snapshot_row(
+                                    update.row,
+                                    &update.pixels,
+                                    &mut transfer_buffer,
+                                ) {
+                                    log::error!("[LCD] streaming history row write failed: {error}");
+                                    return;
+                                }
+                                if update.row == 0 {
+                                    log::info!(
+                                        "[SNAPSHOT] first history LCD row drawn id={history_id} elapsed_ms={}",
+                                        update.elapsed_ms
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) | Err(TryRecvError::Empty) => break,
                 }
             }
         }
@@ -981,6 +1187,7 @@ fn main() {
                                     );
                                 }
                                 let (sender, receiver) = mpsc::sync_channel(1);
+                                let (row_sender, row_receiver) = mpsc::sync_channel(2);
                                 let worker = thread::Builder::new()
                                     .name("history-snapshot".to_owned())
                                     .stack_size(16 * 1024)
@@ -1018,9 +1225,22 @@ fn main() {
                                                 );
                                                 let decode_started = std::time::Instant::now();
                                                 log::info!(
-                                                    "[SNAPSHOT] JPEG decode started source=history id={history_id}"
+                                                    "[SNAPSHOT] block JPEG decode started source=history id={history_id} bytes={}",
+                                                    jpeg.len()
                                                 );
-                                                let result = decode_snapshot(&jpeg);
+                                                let result = match decode_snapshot_in_blocks(
+                                                    &jpeg,
+                                                    SnapshotOwner::History(history_id),
+                                                    row_sender.clone(),
+                                                ) {
+                                                    Ok(image) => Ok(image),
+                                                    Err(block_error) => {
+                                                        log::warn!(
+                                                            "[SNAPSHOT] block decoder unavailable source=history id={history_id}; using Rust fallback: {block_error}"
+                                                        );
+                                                        decode_snapshot(&jpeg)
+                                                    }
+                                                };
                                                 match &result {
                                                     Ok(image) => log::info!(
                                                         "[SNAPSHOT] JPEG decode complete source=history id={history_id} pixels={} elapsed_ms={}",
@@ -1038,6 +1258,7 @@ fn main() {
                                     });
                                 if worker.is_ok() {
                                     history_snapshot_receiver = Some((history_id, receiver));
+                                    history_snapshot_rows = Some(row_receiver);
                                 } else {
                                     let _ = status_leds.set_storage_activity(false);
                                     ui.set_history_snapshot_failed(history_id);
@@ -1451,25 +1672,31 @@ fn spawn_alarm_snapshot_worker(
     (
         SyncSender<(u64, u32)>,
         Receiver<(u64, Result<(Vec<Rgb565>, Vec<u8>), String>)>,
+        Receiver<SnapshotRow>,
     ),
     String,
 > {
     let (request_sender, request_receiver) = mpsc::sync_channel::<(u64, u32)>(8);
     let (result_sender, result_receiver) = mpsc::sync_channel(1);
+    let (row_sender, row_receiver) = mpsc::sync_channel(2);
     thread::Builder::new()
         .name("alarm-snapshot".to_owned())
         .stack_size(16 * 1024)
         .spawn(move || {
             while let Ok((sequence, channel)) = request_receiver.recv() {
-                let result = fetch_and_decode_snapshot(&config, channel, "alarm");
-                let result = result.map(|(image, jpeg)| (image, jpeg));
+                let result = fetch_and_decode_alarm_snapshot(
+                    &config,
+                    channel,
+                    sequence,
+                    row_sender.clone(),
+                );
                 if result_sender.send((sequence, result)).is_err() {
                     break;
                 }
             }
         })
         .map_err(|_| "alarm snapshot worker could not start".to_owned())?;
-    Ok((request_sender, result_receiver))
+    Ok((request_sender, result_receiver, row_receiver))
 }
 
 fn fetch_and_decode_snapshot(
@@ -1521,6 +1748,55 @@ fn fetch_and_decode_snapshot(
     }
 }
 
+fn fetch_and_decode_alarm_snapshot(
+    config: &NvrConfig,
+    channel: u32,
+    sequence: u64,
+    preview_sender: SyncSender<SnapshotRow>,
+) -> Result<(Vec<Rgb565>, Vec<u8>), String> {
+    let download_started = std::time::Instant::now();
+    log::info!("[SNAPSHOT] download started source=alarm channel={channel}");
+    let jpeg = nvr::fetch_snapshot(config, channel).map_err(|error| {
+        log::warn!(
+            "[SNAPSHOT] download failed source=alarm channel={channel} elapsed_ms={} error={error}",
+            download_started.elapsed().as_millis()
+        );
+        error
+    })?;
+    log::info!(
+        "[SNAPSHOT] download complete source=alarm channel={channel} bytes={} elapsed_ms={}",
+        jpeg.len(),
+        download_started.elapsed().as_millis()
+    );
+
+    let decode_started = std::time::Instant::now();
+    log::info!(
+        "[SNAPSHOT] block JPEG decode started source=alarm channel={channel} bytes={}",
+        jpeg.len()
+    );
+    let image = match decode_snapshot_in_blocks(
+        &jpeg,
+        SnapshotOwner::Alarm(sequence),
+        preview_sender,
+    ) {
+        Ok(image) => {
+            log::info!(
+                "[SNAPSHOT] block JPEG decode complete source=alarm channel={channel} pixels={} elapsed_ms={}",
+                image.len(),
+                decode_started.elapsed().as_millis()
+            );
+            image
+        }
+        Err(block_error) => {
+            log::warn!(
+                "[SNAPSHOT] block decoder unavailable source=alarm channel={channel}; using Rust fallback: {block_error}"
+            );
+            decode_snapshot(&jpeg)?
+        }
+    };
+    Ok((image, jpeg))
+}
+
 fn event_timestamp_ms(event: &pager_dahua::Event) -> u64 {
     pager_dahua::event_timestamp_utc_ms(event)
         .or_else(|| {
@@ -1566,6 +1842,73 @@ fn decode_snapshot(jpeg: &[u8]) -> Result<Vec<Rgb565>, String> {
         conversion_started.elapsed().as_millis()
     );
     Ok(pixels)
+}
+
+fn decode_snapshot_in_blocks(
+    jpeg: &[u8],
+    owner: SnapshotOwner,
+    sender: SyncSender<SnapshotRow>,
+) -> Result<Vec<Rgb565>, String> {
+    if jpeg.is_empty() || jpeg.len() > i32::MAX as usize {
+        return Err("JPEG input size is outside the decoder limit".to_owned());
+    }
+
+    let sink = Box::new(JpegBlockSink {
+        owner,
+        sender,
+        source_width: 0,
+        source_height: 0,
+        next_target_row: 0,
+        image: vec![Rgb565::BLACK; (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize],
+        callback_error: None,
+        started_at: std::time::Instant::now(),
+    });
+    let sink_pointer = Box::into_raw(sink);
+    let mut image_width = 0_u16;
+    let mut image_height = 0_u16;
+    // SAFETY: the JPEG slice and boxed callback context stay alive for the
+    // synchronous C decode call. The C bridge calls back only during that call.
+    let decoder_result = unsafe {
+        pager_jpeg_decode_blocks(
+            jpeg.as_ptr(),
+            jpeg.len(),
+            jpeg_block_ready,
+            sink_pointer.cast(),
+            &mut image_width,
+            &mut image_height,
+        )
+    };
+    // SAFETY: ownership of the box was transferred above and the C function
+    // does not retain the callback context after it returns.
+    let mut sink = unsafe { Box::from_raw(sink_pointer) };
+    if let Some(error) = sink.callback_error.take() {
+        return Err(error);
+    }
+    if decoder_result != 0 {
+        return Err(format!("Espressif block JPEG decoder error {decoder_result}"));
+    }
+    if image_width == 0
+        || image_height == 0
+        || sink.next_target_row != AREA_IMAGE_HEIGHT as usize
+    {
+        return Err(format!(
+            "block JPEG decoder returned incomplete geometry {image_width}x{image_height} rows={}",
+            sink.next_target_row
+        ));
+    }
+    if sink.source_width != usize::from(image_width)
+        || sink.source_height != usize::from(image_height)
+    {
+        return Err("block callback dimensions do not match JPEG header".to_owned());
+    }
+    log::info!(
+        "[SNAPSHOT] block JPEG dimensions={}x{}; LCD output={}x{}",
+        image_width,
+        image_height,
+        AREA_IMAGE_WIDTH,
+        AREA_IMAGE_HEIGHT
+    );
+    Ok(sink.image)
 }
 
 fn persist_areas(

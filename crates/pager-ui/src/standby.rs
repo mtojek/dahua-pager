@@ -696,6 +696,35 @@ impl Ui {
         }
     }
 
+    /// Add a decoded row to the selected history snapshot before the JPEG
+    /// decoder has completed the remaining blocks.
+    pub fn set_history_snapshot_row(&mut self, id: u64, row: usize, pixels: &[Rgb565]) {
+        if row >= AREA_IMAGE_HEIGHT as usize
+            || pixels.len() != AREA_IMAGE_WIDTH as usize
+            || self.history_loading != Some(id)
+            || !self
+                .selected_history_entry()
+                .is_some_and(|entry| entry.id == id)
+        {
+            return;
+        }
+        if !self
+            .history_image
+            .as_ref()
+            .is_some_and(|(image_id, _)| *image_id == id)
+        {
+            self.history_image = Some((
+                id,
+                vec![Rgb565::BLACK; (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize],
+            ));
+        }
+        let Some((_, image)) = self.history_image.as_mut() else {
+            return;
+        };
+        let start = row * AREA_IMAGE_WIDTH as usize;
+        image[start..start + pixels.len()].copy_from_slice(pixels);
+    }
+
     pub fn set_history_snapshot_file(&mut self, id: u64, file_name: String) {
         if let Some(entry) = self.history.iter_mut().find(|entry| entry.id == id) {
             entry.snapshot_file = Some(file_name);
@@ -769,6 +798,23 @@ impl Ui {
             presentation.snapshot_error = image.is_none();
             presentation.image = image;
         }
+    }
+
+    /// Place a decoded JPEG row into a snapshot while the decoder is still
+    /// producing later rows. This lets the device show an alarm image before
+    /// the complete JPEG has finished decoding.
+    pub fn set_alarm_snapshot_row(&mut self, sequence: u64, row: usize, pixels: &[Rgb565]) {
+        if row >= AREA_IMAGE_HEIGHT as usize || pixels.len() != AREA_IMAGE_WIDTH as usize {
+            return;
+        }
+        let Some(presentation) = self.alarm_presentations.get_mut(&sequence) else {
+            return;
+        };
+        let image = presentation.image.get_or_insert_with(|| {
+            vec![Rgb565::BLACK; (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize]
+        });
+        let start = row * AREA_IMAGE_WIDTH as usize;
+        image[start..start + pixels.len()].copy_from_slice(pixels);
     }
 
     pub fn alarm_presentation(&self, sequence: u64) -> Option<&AlarmPresentation> {
@@ -1865,6 +1911,62 @@ mod tests {
         assert_eq!(ui.physical_actions()[2], Some(Action::Back));
         ui.apply(Action::Back, &mut pager);
         assert_eq!(ui.screen, Screen::History);
+    }
+
+    #[test]
+    fn alarm_snapshot_rows_are_visible_while_decode_is_still_in_progress() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        pager.detect_with_rectangle(0, 10, None);
+        ui.sync_alarms(&pager);
+        let sequence = pager.alarms[0].sequence;
+        let row = vec![Rgb565::RED; AREA_IMAGE_WIDTH as usize];
+
+        ui.set_alarm_snapshot_row(sequence, 3, &row);
+
+        let presentation = ui.alarm_presentation(sequence).unwrap();
+        assert!(presentation.snapshot_loading);
+        assert!(!presentation.snapshot_error);
+        let image = presentation.image.as_ref().unwrap();
+        assert_eq!(image.len(), (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize);
+        let row_start = 3 * AREA_IMAGE_WIDTH as usize;
+        assert!(
+            image[row_start..row_start + row.len()]
+                .iter()
+                .all(|pixel| *pixel == Rgb565::RED)
+        );
+        assert_eq!(image[0], Rgb565::BLACK);
+
+        ui.set_alarm_snapshot(sequence, Some(image.clone()));
+        assert!(!ui.alarm_presentation(sequence).unwrap().snapshot_loading);
+    }
+
+    #[test]
+    fn history_snapshot_rows_are_visible_while_decode_is_still_in_progress() {
+        let mut ui = Ui::default();
+        ui.add_history_entry(HistoryEntry {
+            id: 4,
+            camera_name: "Backyard".to_owned(),
+            timestamp: "2026-11-26 10:00:00".to_owned(),
+            description: "Human".to_owned(),
+            snapshot_file: Some("4.jpg".to_owned()),
+        });
+        ui.set_history_snapshot_loading(4);
+        let row = vec![Rgb565::GREEN; AREA_IMAGE_WIDTH as usize];
+
+        ui.set_history_snapshot_row(4, 3, &row);
+
+        assert_eq!(ui.history_loading, Some(4));
+        let (image_id, image) = ui.history_image.as_ref().unwrap();
+        assert_eq!(*image_id, 4);
+        assert_eq!(image.len(), (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize);
+        let row_start = 3 * AREA_IMAGE_WIDTH as usize;
+        assert!(
+            image[row_start..row_start + row.len()]
+                .iter()
+                .all(|pixel| *pixel == Rgb565::GREEN)
+        );
+        assert_eq!(image[0], Rgb565::BLACK);
     }
 
     #[test]

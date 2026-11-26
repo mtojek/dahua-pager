@@ -2,7 +2,10 @@ mod image;
 mod input;
 mod standby;
 mod tile;
-pub use image::{decode_jpeg_scaled_rgb24, resize_rgb24_to_rgb565};
+pub use image::{
+    Rgb565BlockGeometry, decode_jpeg_scaled_rgb24, resize_rgb24_to_rgb565,
+    resize_rgb565_le_block_row,
+};
 pub use input::{
     JoystickDirection, JoystickRepeater, TouchEffect, TouchEvent, TouchGesture, TouchTracker,
     classify_joystick,

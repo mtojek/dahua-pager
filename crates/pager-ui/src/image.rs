@@ -71,9 +71,73 @@ pub fn resize_rgb24_to_rgb565(
     Some(output)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb565BlockGeometry {
+    pub source_width: usize,
+    pub source_height: usize,
+    pub block_y: usize,
+    pub block_height: usize,
+    pub target_width: usize,
+    pub target_height: usize,
+    pub target_y: usize,
+}
+
+/// Downsample one RGB565-LE source block to one target row. Returns `None` for
+/// invalid geometry and an empty vector when the target row is in another block.
+pub fn resize_rgb565_le_block_row(
+    source: &[u8],
+    geometry: Rgb565BlockGeometry,
+) -> Option<Vec<Rgb565>> {
+    let Rgb565BlockGeometry {
+        source_width,
+        source_height,
+        block_y,
+        block_height,
+        target_width,
+        target_height,
+        target_y,
+    } = geometry;
+    let expected_len = source_width.checked_mul(block_height)?.checked_mul(2)?;
+    if source_width == 0
+        || source_height == 0
+        || block_height == 0
+        || target_width == 0
+        || target_height == 0
+        || target_y >= target_height
+        || source.len() != expected_len
+        || block_y.checked_add(block_height)? > source_height
+    {
+        return None;
+    }
+    let source_y = target_y.checked_mul(source_height)? / target_height;
+    if source_y < block_y || source_y >= block_y + block_height {
+        return Some(Vec::new());
+    }
+
+    let row_start = (source_y - block_y) * source_width * 2;
+    let row = &source[row_start..row_start + source_width * 2];
+    Some(
+        (0..target_width)
+            .map(|target_x| {
+                let source_x = target_x * source_width / target_width;
+                let offset = source_x * 2;
+                let value = u16::from_le_bytes([row[offset], row[offset + 1]]);
+                Rgb565::new(
+                    ((value >> 11) & 0x1f) as u8,
+                    ((value >> 5) & 0x3f) as u8,
+                    (value & 0x1f) as u8,
+                )
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_jpeg_scaled_rgb24, resize_rgb24_to_rgb565};
+    use super::{
+        Rgb565BlockGeometry, decode_jpeg_scaled_rgb24, resize_rgb24_to_rgb565,
+        resize_rgb565_le_block_row,
+    };
     use embedded_graphics::{pixelcolor::Rgb565, prelude::RgbColor};
 
     #[test]
@@ -96,6 +160,35 @@ mod tests {
     fn rejects_invalid_rgb24_geometry_or_input_length() {
         assert!(resize_rgb24_to_rgb565(&[], 0, 1, 1, 1).is_none());
         assert!(resize_rgb24_to_rgb565(&[0; 5], 2, 1, 1, 1).is_none());
+    }
+
+    #[test]
+    fn downsamples_rgb565_le_rows_only_when_the_target_row_hits_the_block() {
+        let source = [
+            0x00, 0xf8, // red
+            0xe0, 0x07, // green
+            0x1f, 0x00, // blue
+            0xff, 0xff, // white
+        ];
+        let geometry = |target_y| Rgb565BlockGeometry {
+            source_width: 2,
+            source_height: 4,
+            block_y: 0,
+            block_height: 2,
+            target_width: 2,
+            target_height: 4,
+            target_y,
+        };
+        assert_eq!(
+            resize_rgb565_le_block_row(&source, geometry(0)).unwrap(),
+            [Rgb565::RED, Rgb565::GREEN]
+        );
+        assert!(
+            resize_rgb565_le_block_row(&source, geometry(3))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(resize_rgb565_le_block_row(&[0; 7], geometry(0)).is_none());
     }
 
     #[test]
