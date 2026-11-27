@@ -684,11 +684,31 @@ pub fn parse_message(bytes: &[u8]) -> Result<Message> {
     }))
 }
 
-/// Extract validated 4K human rectangles from a Dahua SmartMotionHuman Start.
-/// Coordinates use the recorder's 0..8192 plane; Stop and malformed events are
-/// intentionally ignored so callers cannot create an alarm from partial data.
-pub fn human_detection(event: &Event) -> Option<(Vec<[u16; 4]>, String)> {
-    if event.code != "SmartMotionHuman" || event.action != "Start" {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DetectionKind {
+    Human,
+    Vehicle,
+}
+
+impl DetectionKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Human => "Human",
+            Self::Vehicle => "Vehicle",
+        }
+    }
+}
+
+/// Extract validated 4K human or vehicle rectangles from a Dahua smart-motion
+/// Start event. Coordinates use the recorder's 0..8192 plane; Stop and
+/// malformed events are intentionally ignored.
+pub fn smart_motion_detection(event: &Event) -> Option<(Vec<[u16; 4]>, String, DetectionKind)> {
+    let kind = match event.code.as_str() {
+        "SmartMotionHuman" => DetectionKind::Human,
+        "SmartMotionVehicle" => DetectionKind::Vehicle,
+        _ => return None,
+    };
+    if event.action != "Start" {
         return None;
     }
     let timestamp = event.data.get("LocaleTime")?.as_str()?.to_owned();
@@ -709,7 +729,13 @@ pub fn human_detection(event: &Event) -> Option<(Vec<[u16; 4]>, String)> {
                 .then_some(rect)
         })
         .collect::<Vec<_>>();
-    (!rectangles.is_empty()).then_some((rectangles, timestamp))
+    (!rectangles.is_empty()).then_some((rectangles, timestamp, kind))
+}
+
+/// Compatibility helper for callers interested only in human detection.
+pub fn human_detection(event: &Event) -> Option<(Vec<[u16; 4]>, String)> {
+    let (rectangles, timestamp, kind) = smart_motion_detection(event)?;
+    (kind == DetectionKind::Human).then_some((rectangles, timestamp))
 }
 
 /// HTTP transfer decoding is handled by reqwest. This parses the MIME parts only.
@@ -1223,6 +1249,16 @@ pub fn parse_http_date_ms(value: &str) -> Option<u64> {
     u64::try_from(seconds).ok()?.checked_mul(1_000)
 }
 
+/// Parse Dahua `global.cgi?action=getCurrentTime` output. The API returns
+/// `result = YYYY-M-D H:M:S` in the recorder's local timezone.
+pub fn parse_current_time_response(body: &[u8]) -> Option<String> {
+    let response = std::str::from_utf8(body).ok()?.trim();
+    let (key, value) = response.split_once('=')?;
+    let value = value.trim();
+    (key.trim() == "result" && parse_local_datetime_components(value).is_some())
+        .then(|| value.to_owned())
+}
+
 /// Parse and strictly validate a Dahua local timestamp before timezone conversion.
 pub fn parse_local_datetime_components(value: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
     let (date, time) = value.split_once(' ')?;
@@ -1295,8 +1331,9 @@ mod camera_settings_tests {
     use super::{
         BoundedReadError, CameraSettings, Config, DEFAULT_DEV_STORAGE_BUDGET_MB, Error,
         MAX_CONFIG_BYTES, MAX_SNAPSHOT_BYTES, MessageDeadline, ScheduleSettings, ScheduledMode,
-        basic_authorization_header_value, history_storage_budget, parse_event_multipart_boundary,
-        parse_http_date_ms, parse_local_datetime_components, read_limited_bytes, sidecar_path,
+        basic_authorization_header_value, history_storage_budget, parse_current_time_response,
+        parse_event_multipart_boundary, parse_http_date_ms, parse_local_datetime_components,
+        read_limited_bytes, sidecar_path,
     };
     use std::{
         io::Cursor,
@@ -1340,6 +1377,23 @@ mod camera_settings_tests {
         assert_eq!(parse_http_date_ms("Mon, 29 Feb 2023 12:00:00 GMT"), None);
         assert_eq!(parse_http_date_ms("Mon, 01 Jan 2024 25:00:00 GMT"), None);
         assert_eq!(parse_http_date_ms("not a date"), None);
+    }
+
+    #[test]
+    fn dahua_current_time_response_accepts_local_time_and_rejects_invalid_payloads() {
+        assert_eq!(
+            parse_current_time_response(b"result = 2026-11-28 22:15:09\r\n"),
+            Some("2026-11-28 22:15:09".to_owned())
+        );
+        assert_eq!(
+            parse_current_time_response(b"result=2026-7-3 8:05:02"),
+            Some("2026-7-3 8:05:02".to_owned())
+        );
+        assert_eq!(parse_current_time_response(b"result = ERROR"), None);
+        assert_eq!(
+            parse_current_time_response(b"time = 2026-11-28 22:15:09"),
+            None
+        );
     }
 
     #[test]

@@ -251,6 +251,7 @@ pub fn reconcile_history_snapshots(
 pub struct AlarmPresentation {
     pub camera_name: String,
     pub timestamp: String,
+    pub description: String,
     pub image: Option<Vec<Rgb565>>,
     pub snapshot_loading: bool,
     pub snapshot_error: bool,
@@ -771,6 +772,7 @@ impl Ui {
                     .or_insert(AlarmPresentation {
                         camera_name,
                         timestamp: String::new(),
+                        description: "Human".to_owned(),
                         image: None,
                         snapshot_loading: true,
                         snapshot_error: false,
@@ -824,6 +826,12 @@ impl Ui {
     pub fn set_alarm_timestamp(&mut self, sequence: u64, timestamp: String) {
         if let Some(presentation) = self.alarm_presentations.get_mut(&sequence) {
             presentation.timestamp = timestamp;
+        }
+    }
+
+    pub fn set_alarm_description(&mut self, sequence: u64, description: impl Into<String>) {
+        if let Some(presentation) = self.alarm_presentations.get_mut(&sequence) {
+            presentation.description = description.into();
         }
     }
 
@@ -933,6 +941,22 @@ impl Ui {
             camera.snapshot_error = image.is_none();
             camera.image = image;
         }
+    }
+
+    /// Place one decoded row into the area editor preview without marking the
+    /// snapshot ready for input until the decoder reports completion.
+    pub fn set_camera_image_row(&mut self, index: u32, row: usize, pixels: &[Rgb565]) {
+        if row >= AREA_IMAGE_HEIGHT as usize || pixels.len() != AREA_IMAGE_WIDTH as usize {
+            return;
+        }
+        let Some(camera) = self.cameras.iter_mut().find(|camera| camera.index == index) else {
+            return;
+        };
+        let image = camera.image.get_or_insert_with(|| {
+            vec![Rgb565::BLACK; (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize]
+        });
+        let start = row * AREA_IMAGE_WIDTH as usize;
+        image[start..start + pixels.len()].copy_from_slice(pixels);
     }
 
     pub fn save_completed(&mut self) {
@@ -1158,7 +1182,12 @@ impl Ui {
                 )
             } else {
                 match self.screen {
-                    Screen::Alarm => "Human".to_owned(),
+                    Screen::Alarm => pager
+                        .alarms
+                        .get(pager.selected)
+                        .and_then(|alarm| self.alarm_presentation(alarm.sequence))
+                        .map(|presentation| presentation.description.clone())
+                        .unwrap_or_else(|| "Human".to_owned()),
                     Screen::History => "HISTORY".to_owned(),
                     Screen::Settings => "SETTINGS".to_owned(),
                     Screen::Schedule => "SCHEDULE".to_owned(),
@@ -1914,6 +1943,19 @@ mod tests {
     }
 
     #[test]
+    fn alarm_presentation_keeps_the_detection_type_for_the_alarm_header() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        let sequence = pager.detect_with_rectangle(0, 10, None).unwrap();
+        ui.sync_alarms(&pager);
+        ui.set_alarm_description(sequence, "Vehicle");
+        assert_eq!(
+            ui.alarm_presentation(sequence).unwrap().description,
+            "Vehicle"
+        );
+    }
+
+    #[test]
     fn alarm_snapshot_rows_are_visible_while_decode_is_still_in_progress() {
         let mut ui = Ui::default();
         let mut pager = Pager::default();
@@ -2382,6 +2424,35 @@ mod tests {
         assert!(!ui.cameras()[0].snapshot_loading);
         assert!(!ui.cameras()[0].snapshot_error);
         assert!(ui.cameras()[0].image.is_some());
+    }
+
+    #[test]
+    fn area_snapshot_rows_preview_early_but_keep_grid_input_disabled_until_complete() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        ui.set_cameras(vec![AreaCamera::new(1, "Backyard")]);
+        ui.screen = Screen::AreaCameras;
+        ui.lcd_click(Point::new(20, 50), &mut pager);
+
+        let row = vec![Rgb565::WHITE; AREA_IMAGE_WIDTH as usize];
+        ui.set_camera_image_row(1, 0, &row);
+        let partial = ui.cameras()[0].image.as_ref().unwrap();
+        assert!(
+            partial[..AREA_IMAGE_WIDTH as usize]
+                .iter()
+                .all(|pixel| *pixel == Rgb565::WHITE)
+        );
+        assert!(ui.cameras()[0].snapshot_loading);
+        assert!(!ui.area_editor_snapshot_ready());
+
+        ui.set_camera_image(
+            1,
+            Some(vec![
+                Rgb565::WHITE;
+                (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize
+            ]),
+        );
+        assert!(ui.area_editor_snapshot_ready());
     }
 
     #[test]

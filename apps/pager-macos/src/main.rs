@@ -5,7 +5,8 @@ use minifb::{CursorStyle, Key, KeyRepeat, MouseButton, MouseMode, Scale, Window,
 use pager_core::{Mode, Pager, Rectangle as AlarmRectangle};
 use pager_dahua::{
     Camera, CameraSettings, Config, ConnectionState, DEFAULT_DEV_STORAGE_BUDGET_MB, DahuaClient,
-    Error as DahuaError, Event, MAX_SNAPSHOT_BYTES, Message, ScheduleSettings, Subscription,
+    DetectionKind, Error as DahuaError, Event, MAX_SNAPSHOT_BYTES, Message, ScheduleSettings,
+    Subscription,
 };
 use pager_ui::{
     AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, AREA_ROWS, Action, AreaCamera,
@@ -470,8 +471,8 @@ fn start_alarm_snapshot_worker(
     (request_tx, result_rx)
 }
 
-fn human_detection(event: &Event) -> Option<(Vec<AlarmRectangle>, String)> {
-    let (rectangles, timestamp) = pager_dahua::human_detection(event)?;
+fn smart_motion_detection(event: &Event) -> Option<(Vec<AlarmRectangle>, String, DetectionKind)> {
+    let (rectangles, timestamp, kind) = pager_dahua::smart_motion_detection(event)?;
     Some((
         rectangles
             .into_iter()
@@ -483,6 +484,7 @@ fn human_detection(event: &Event) -> Option<(Vec<AlarmRectangle>, String)> {
             })
             .collect(),
         timestamp,
+        kind,
     ))
 }
 
@@ -531,6 +533,7 @@ fn record_history_event(
     ui: &mut Ui,
     timestamp: &str,
     camera: u8,
+    description: &str,
 ) -> Option<u64> {
     let storage_before = history.storage_stats().ok();
     let camera_name = ui
@@ -538,7 +541,7 @@ fn record_history_event(
         .get(camera as usize)
         .map(|camera| camera.name.clone())
         .unwrap_or_else(|| format!("Camera {}", camera + 1));
-    let description = "Human".to_owned();
+    let description = description.to_owned();
     let result = history.record(
         timestamp.to_owned(),
         camera_name.clone(),
@@ -781,7 +784,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(start_alarm_snapshot_worker)
         .map(|(tx, rx)| (Some(tx), Some(rx)))
         .unwrap_or((None, None));
-    let mut seen_event_ids = std::collections::VecDeque::<(u32, u64)>::new();
+    let mut seen_event_ids = std::collections::VecDeque::<(u32, DetectionKind, u64)>::new();
     let mut snapshot_history_ids = std::collections::HashMap::<u64, u64>::new();
     let mut history_snapshot_attempt = None;
     let mut history_snapshot_receiver: Option<(u64, HistorySnapshotResults)> = None;
@@ -829,29 +832,40 @@ fn main() -> Result<(), Box<dyn Error>> {
                         event.code, event.action, event.channel
                     ),
                 );
-                if demo_mode && event.code == "SmartMotionHuman" {
+                if demo_mode
+                    && matches!(
+                        event.code.as_str(),
+                        "SmartMotionHuman" | "SmartMotionVehicle"
+                    )
+                {
                     log(
                         "DEMO",
                         format!(
-                            "live human event action={} observed but suppressed in demo_mode",
-                            event.action
+                            "live {} event action={} observed but suppressed in demo_mode",
+                            event.code, event.action
                         ),
                     );
                     continue;
                 }
-                let Some((rectangles, timestamp)) = human_detection(&event) else {
-                    if event.code == "SmartMotionHuman" {
+                let Some((rectangles, timestamp, kind)) = smart_motion_detection(&event) else {
+                    if matches!(
+                        event.code.as_str(),
+                        "SmartMotionHuman" | "SmartMotionVehicle"
+                    ) {
                         if event.action == "Start" {
                             log(
                                 "DETECTION WARNING",
-                                "SmartMotionHuman Start had no valid timestamp/rectangle; ignored",
+                                format!(
+                                    "{} Start had no valid timestamp/rectangle; ignored",
+                                    event.code
+                                ),
                             );
                         } else {
                             log(
                                 "DETECTION",
                                 format!(
-                                    "SmartMotionHuman action={} does not create a new alarm",
-                                    event.action
+                                    "{} action={} does not create a new alarm",
+                                    event.code, event.action
                                 ),
                             );
                         }
@@ -861,12 +875,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if event.channel >= 6 {
                     log(
                         "DETECTION",
-                        format!("ignored human event: unsupported channel {}", event.channel),
+                        format!(
+                            "ignored {} event: unsupported channel {}",
+                            kind.label(),
+                            event.channel
+                        ),
                     );
                     continue;
                 }
                 if let Some(event_id) = event_id {
-                    let event_key = (event.channel, event_id);
+                    let event_key = (event.channel, kind, event_id);
                     if seen_event_ids.contains(&event_key) {
                         log(
                             "DETECTION",
@@ -888,8 +906,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     log(
                         "DETECTION",
                         format!(
-                            "human event ignored: no detected rectangle intersects saved area mask (channel={}, objects={})",
-                            event.channel, object_count
+                            "{} event ignored: no detected rectangle intersects saved area mask (channel={}, objects={})",
+                            kind.label(),
+                            event.channel,
+                            object_count
                         ),
                     );
                     continue;
@@ -897,8 +917,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 log(
                     "DETECTION",
                     format!(
-                        "human rectangle accepted channel={} rect=[{},{},{},{}] time={timestamp}",
-                        event.channel, rect.left, rect.top, rect.right, rect.bottom
+                        "{} rectangle accepted channel={} rect=[{},{},{},{}] time={timestamp}",
+                        kind.label(),
+                        event.channel,
+                        rect.left,
+                        rect.top,
+                        rect.right,
+                        rect.bottom
                     ),
                 );
                 if pager.mode == Mode::Disarmed {
@@ -916,6 +941,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         );
                     }
                     ui.set_alarm_timestamp(sequence, timestamp.clone());
+                    ui.set_alarm_description(sequence, kind.label());
                     let history_id = {
                         let _activity = FileIoActivity::begin(file_io_active.clone());
                         record_history_event(
@@ -923,6 +949,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             &mut ui,
                             &timestamp,
                             event.channel as u8,
+                            kind.label(),
                         )
                     };
                     if let Some(history_id) = history_id {
@@ -953,8 +980,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     log(
                         "ALARM",
                         format!(
-                            "created sequence={sequence} channel={} acknowledged=no mode={:?}",
-                            event.channel, pager.mode
+                            "created {} sequence={sequence} channel={} acknowledged=no mode={:?}",
+                            kind.label(),
+                            event.channel,
+                            pager.mode
                         ),
                     );
                 } else if pager.mode != Mode::Disarmed {
@@ -987,7 +1016,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                     let history_id = {
                         let _activity = FileIoActivity::begin(file_io_active.clone());
-                        record_history_event(&mut history_store, &mut ui, &timestamp, camera)
+                        record_history_event(
+                            &mut history_store,
+                            &mut ui,
+                            &timestamp,
+                            camera,
+                            "Human",
+                        )
                     };
                     let _ = history_id
                         .map(|history_id| snapshot_history_ids.insert(sequence, history_id));
@@ -1487,7 +1522,7 @@ mod status_tests {
                 "object": [{"HumamID": 82251, "Rect": [3232, 1792, 4024, 4608]}]
             }),
         };
-        let (rectangles, timestamp) = human_detection(&event).unwrap();
+        let (rectangles, timestamp, kind) = smart_motion_detection(&event).unwrap();
         assert_eq!(
             rectangles,
             vec![AlarmRectangle {
@@ -1498,6 +1533,33 @@ mod status_tests {
             }]
         );
         assert_eq!(timestamp, "2026-10-28 19:38:27");
+        assert_eq!(kind, DetectionKind::Human);
+    }
+
+    #[test]
+    fn smart_motion_vehicle_start_extracts_the_4k_camera_rectangle() {
+        let event = Event {
+            code: "SmartMotionVehicle".into(),
+            action: "Start".into(),
+            channel: 0,
+            data: serde_json::json!({
+                "LocaleTime": "2026-11-27 08:47:12",
+                "EventID": 133067,
+                "object": [{"VehicleID": 183262, "Rect": [5424, 64, 6504, 1232]}]
+            }),
+        };
+        let (rectangles, timestamp, kind) = smart_motion_detection(&event).unwrap();
+        assert_eq!(
+            rectangles,
+            vec![AlarmRectangle {
+                left: 5424,
+                top: 64,
+                right: 6504,
+                bottom: 1232
+            }]
+        );
+        assert_eq!(timestamp, "2026-11-27 08:47:12");
+        assert_eq!(kind, DetectionKind::Vehicle);
     }
 
     #[test]
@@ -1511,10 +1573,10 @@ mod status_tests {
                 "object": [{"Rect": [2856, 6144, 3848, 8096]}]
             }),
         };
-        assert!(human_detection(&event).is_none());
+        assert!(smart_motion_detection(&event).is_none());
         event.action = "Start".into();
         event.data["object"][0]["Rect"] = serde_json::json!([8000, 100, 8200, 200]);
-        assert!(human_detection(&event).is_none());
+        assert!(smart_motion_detection(&event).is_none());
     }
 
     #[test]

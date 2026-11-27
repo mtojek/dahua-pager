@@ -1,5 +1,6 @@
 use pager_dahua::{
-    Message, MultipartReader, event_timestamp_utc_ms, human_detection, parse_message,
+    DetectionKind, Message, MultipartReader, event_timestamp_utc_ms, human_detection,
+    parse_message, smart_motion_detection,
 };
 use std::io::{self, Cursor, Read};
 
@@ -152,6 +153,33 @@ fn human_detection_extracts_only_valid_start_rectangles() {
         };
         assert_eq!(human_detection(&event), None, "{geometry}");
     }
+}
+
+#[test]
+fn vehicle_detection_extracts_start_rectangles_and_ignores_stop() {
+    let start = parse_message(
+        br#"Code=SmartMotionVehicle;action=Start;index=1;data={"EventID":133067,"LocaleTime":"2026-11-27 08:47:12","object":[{"Rect":[5424,64,6504,1232],"VehicleID":183262}]}"#,
+    )
+    .unwrap();
+    let Message::Event(start) = start else {
+        panic!()
+    };
+    assert_eq!(
+        smart_motion_detection(&start),
+        Some((
+            vec![[5424, 64, 6504, 1232]],
+            "2026-11-27 08:47:12".to_owned(),
+            DetectionKind::Vehicle,
+        ))
+    );
+    assert_eq!(human_detection(&start), None);
+
+    let stop = parse_message(
+        br#"Code=SmartMotionVehicle;action=Stop;index=1;data={"EventID":133067,"LocaleTime":"2026-11-27 08:47:12","object":[{"Rect":[5424,64,6504,1232],"VehicleID":183262}]}"#,
+    )
+    .unwrap();
+    let Message::Event(stop) = stop else { panic!() };
+    assert_eq!(smart_motion_detection(&stop), None);
 }
 
 #[test]

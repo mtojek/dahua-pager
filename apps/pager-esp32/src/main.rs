@@ -11,13 +11,13 @@ mod wifi;
 use embedded_graphics::{pixelcolor::Rgb565, prelude::RgbColor};
 use pager_core::{Pager, Rectangle};
 use pager_dahua::{
-    Camera, CameraSettings, Config, NvrConfig, ScheduleSettings, MAX_SNAPSHOT_BYTES,
+    Camera, CameraSettings, Config, DetectionKind, NvrConfig, ScheduleSettings, MAX_SNAPSHOT_BYTES,
 };
 use pager_ui::{
-    classify_joystick, resize_rgb24_to_rgb565, resize_rgb565_le_block_row, Action, AreaCamera,
-    ConnectionStatus, HistoryEntry, JoystickRepeater, Rgb565BlockGeometry, TouchEffect, TouchEvent,
-    TouchGesture, TouchTracker, Ui, AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT,
-    AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
+    classify_joystick, resize_rgb565_le_block_row, Action, AreaCamera, ConnectionStatus,
+    HistoryEntry, JoystickRepeater, Rgb565BlockGeometry, TouchEffect, TouchEvent, TouchGesture,
+    TouchTracker, Ui, AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH,
+    RENDER_TILE_PIXELS,
 };
 use std::{
     collections::HashMap,
@@ -31,6 +31,7 @@ const NVR_UPDATES_PER_LOOP: usize = 16;
 enum SnapshotOwner {
     Alarm(u64),
     History(u64),
+    Area(u32),
 }
 
 struct SnapshotRow {
@@ -41,6 +42,7 @@ struct SnapshotRow {
 }
 
 type AreaSnapshotResult = (u32, Result<Vec<Rgb565>, String>);
+type AreaSnapshotWorker = (Receiver<AreaSnapshotResult>, Receiver<SnapshotRow>);
 type HistorySnapshotResult = Result<Vec<Rgb565>, String>;
 type PendingHistorySnapshot = (u64, Receiver<HistorySnapshotResult>);
 type AlarmSnapshotRequest = (u64, u32);
@@ -436,6 +438,7 @@ fn main() {
     let mut previous_connection_status = status_displayed_before_network_start;
     let mut camera_refresh: Option<Receiver<Result<Vec<Camera>, String>>> = None;
     let mut area_snapshot: Option<Receiver<AreaSnapshotResult>> = None;
+    let mut area_snapshot_rows: Option<Receiver<SnapshotRow>> = None;
     let (mut alarm_snapshot_requests, mut alarm_snapshot_results, alarm_snapshot_rows) =
         match config.as_ref() {
             Some(config) => match spawn_alarm_snapshot_worker(config.nvr.clone()) {
@@ -483,7 +486,7 @@ fn main() {
     let mut joystick_repeater = JoystickRepeater::default();
     let mut touch_tracker = TouchTracker::default();
     let mut touch_gesture = TouchGesture::default();
-    let mut seen_event_ids = std::collections::VecDeque::<(u32, u64)>::new();
+    let mut seen_event_ids = std::collections::VecDeque::<(u32, DetectionKind, u64)>::new();
     let mut last_x = match joystick_x.read_raw() {
         Ok(value) => value,
         Err(error) => {
@@ -564,6 +567,43 @@ fn main() {
                     }
                     Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        if let Some(receiver) = &area_snapshot_rows {
+            for _ in 0..8 {
+                match receiver.try_recv() {
+                    Ok(update) => {
+                        if let SnapshotOwner::Area(channel) = update.owner {
+                            ui.set_camera_image_row(channel, update.row, &update.pixels);
+                            if ui.screen == pager_ui::Screen::AreaEditor
+                                && ui
+                                    .cameras()
+                                    .get(ui.selected_camera())
+                                    .is_some_and(|camera| camera.index == channel)
+                                && !ui.is_asleep()
+                            {
+                                if let Err(error) = display.render_area_snapshot_row(
+                                    update.row,
+                                    &update.pixels,
+                                    &mut transfer_buffer,
+                                ) {
+                                    log::error!(
+                                        "[LCD] streaming Area Settings row write failed: {error}"
+                                    );
+                                    return;
+                                }
+                                if update.row == 0 {
+                                    log::info!(
+                                        "[SNAPSHOT] first Area Settings LCD row drawn channel={channel} elapsed_ms={}",
+                                        update.elapsed_ms
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) | Err(TryRecvError::Empty) => break,
                 }
             }
         }
@@ -681,6 +721,23 @@ fn main() {
                             redraw = true;
                         }
                     }
+                    nvr::NvrUpdate::LocalTime(local_time) => {
+                        if !clock::is_trusted() {
+                            match clock::parse_local_timestamp_ms(&local_time) {
+                                Some(timestamp_ms) => {
+                                    if clock::set_utc_millis(
+                                        timestamp_ms,
+                                        "Dahua getCurrentTime API",
+                                    ) {
+                                        redraw = true;
+                                    }
+                                }
+                                None => log::warn!(
+                                    "[TIME] NVR current-time response could not be converted using the configured local timezone"
+                                ),
+                            }
+                        }
+                    }
                     nvr::NvrUpdate::Status(status) => {
                         if wifi_loss_latched {
                             continue;
@@ -712,7 +769,7 @@ fn main() {
                         );
                         // The NVR's event timestamps are also a clock source when
                         // the device has no internet access. Do this for
-                        // ordinary motion events too; waiting for a valid human
+                        // ordinary motion events too; waiting for a valid object
                         // alarm could leave the schedule disabled indefinitely.
                         let nvr_timestamp_ms =
                             pager_dahua::event_timestamp_utc_ms(&event).or_else(|| {
@@ -729,19 +786,23 @@ fn main() {
                         {
                             redraw = true;
                         }
-                        let Some((rectangles, timestamp)) = pager_dahua::human_detection(&event)
+                        let Some((rectangles, timestamp, kind)) =
+                            pager_dahua::smart_motion_detection(&event)
                         else {
-                            if event.code == "SmartMotionHuman" {
+                            if matches!(
+                                event.code.as_str(),
+                                "SmartMotionHuman" | "SmartMotionVehicle"
+                            ) {
                                 log::info!(
-                                    "[DETECTION] ignored SmartMotionHuman action={} (only valid Start events alarm)",
-                                    event.action
+                                    "[DETECTION] ignored {} action={} (only valid Start events alarm)",
+                                    event.code, event.action
                                 );
                             }
                             continue;
                         };
                         let event_id = event.data.get("EventID").and_then(|value| value.as_u64());
                         if let Some(event_id) = event_id {
-                            let key = (event.channel, event_id);
+                            let key = (event.channel, kind, event_id);
                             if seen_event_ids.contains(&key) {
                                 log::info!(
                                     "[DETECTION] ignored duplicate event channel={}",
@@ -765,7 +826,8 @@ fn main() {
                             .find(|rect| ui.area_contains(event.channel as u8, *rect))
                         else {
                             log::info!(
-                                "[DETECTION] ignored human event outside saved area; channel={}",
+                                "[DETECTION] ignored {} event outside saved area; channel={}",
+                                kind.label(),
                                 event.channel
                             );
                             continue;
@@ -778,6 +840,7 @@ fn main() {
                         ) {
                             ui.sync_alarms(&pager);
                             ui.set_alarm_timestamp(sequence, timestamp.clone());
+                            ui.set_alarm_description(sequence, kind.label());
                             let sounding = pager.sounding();
                             if sounding != previous_sounding {
                                 if let Some(audio) = &alarm_audio {
@@ -790,7 +853,8 @@ fn main() {
                                 previous_sounding = sounding;
                             }
                             log::info!(
-                                "[ALARM] created from SmartMotionHuman Start sequence={sequence} channel={} mode={:?}",
+                                "[ALARM] created from {} Start sequence={sequence} channel={} mode={:?}",
+                                kind.label(),
                                 event.channel + 1,
                                 pager.mode
                             );
@@ -807,7 +871,7 @@ fn main() {
                                         let history_id = history.record(
                                             timestamp.clone(),
                                             camera_name.clone(),
-                                            "Human".to_owned(),
+                                            kind.label().to_owned(),
                                         )?;
                                         if let Err(error) = history.refresh_capacity(storage) {
                                             log::warn!("[STORAGE] post-event capacity refresh failed: {error}");
@@ -825,7 +889,7 @@ fn main() {
                                         id: history_id,
                                         camera_name,
                                         timestamp: timestamp.clone(),
-                                        description: "Human".to_owned(),
+                                        description: kind.label().to_owned(),
                                         snapshot_file: None,
                                     });
                                     Some((history_id, event_timestamp_ms(&event)))
@@ -1044,12 +1108,14 @@ fn main() {
             match receiver.try_recv() {
                 Ok((channel, Ok(image))) => {
                     area_snapshot = None;
+                    area_snapshot_rows = None;
                     ui.set_camera_image(channel, Some(image));
                     log::info!("[SNAPSHOT] Area Settings image decoded for channel={channel}");
                     redraw = true;
                 }
                 Ok((channel, Err(error))) => {
                     area_snapshot = None;
+                    area_snapshot_rows = None;
                     ui.set_camera_image(channel, None);
                     log::error!(
                         "[SNAPSHOT] Area Settings snapshot failed for channel={channel}: {error}"
@@ -1058,6 +1124,7 @@ fn main() {
                 }
                 Err(TryRecvError::Disconnected) => {
                     area_snapshot = None;
+                    area_snapshot_rows = None;
                     if let Some(camera) = ui.cameras().get(ui.selected_camera()) {
                         ui.set_camera_image(camera.index, None);
                     }
@@ -1437,7 +1504,12 @@ fn main() {
                             redraw = true;
                         }
                         if action == Action::SelectAreaCamera {
-                            area_snapshot = begin_area_snapshot(&mut ui, config.as_ref());
+                            if let Some((result, rows)) =
+                                begin_area_snapshot(&mut ui, config.as_ref())
+                            {
+                                area_snapshot = Some(result);
+                                area_snapshot_rows = Some(rows);
+                            }
                         }
                     } else {
                         log::info!(
@@ -1475,7 +1547,12 @@ fn main() {
                                     camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
                                 }
                                 (pager_ui::Screen::AreaCameras, pager_ui::Screen::AreaEditor) => {
-                                    area_snapshot = begin_area_snapshot(&mut ui, config.as_ref());
+                                    if let Some((result, rows)) =
+                                        begin_area_snapshot(&mut ui, config.as_ref())
+                                    {
+                                        area_snapshot = Some(result);
+                                        area_snapshot_rows = Some(rows);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1738,16 +1815,13 @@ fn begin_camera_refresh(
     }
 }
 
-fn begin_area_snapshot(
-    ui: &mut Ui,
-    config: Option<&Config>,
-) -> Option<Receiver<AreaSnapshotResult>> {
+fn begin_area_snapshot(ui: &mut Ui, config: Option<&Config>) -> Option<AreaSnapshotWorker> {
     let channel = ui
         .cameras()
         .get(ui.selected_camera())
         .map(|camera| camera.index)?;
     match config.and_then(|config| spawn_area_snapshot(config.nvr.clone(), channel).ok()) {
-        Some(receiver) => Some(receiver),
+        Some(worker) => Some(worker),
         None => {
             ui.set_camera_image(channel, None);
             log::error!("[SNAPSHOT] could not start Area Settings download");
@@ -1756,21 +1830,18 @@ fn begin_area_snapshot(
     }
 }
 
-fn spawn_area_snapshot(
-    config: NvrConfig,
-    channel: u32,
-) -> Result<Receiver<AreaSnapshotResult>, String> {
+fn spawn_area_snapshot(config: NvrConfig, channel: u32) -> Result<AreaSnapshotWorker, String> {
     let (sender, receiver) = mpsc::sync_channel(1);
+    let (row_sender, row_receiver) = mpsc::sync_channel(2);
     thread::Builder::new()
         .name("area-snapshot".to_owned())
         .stack_size(16 * 1024)
         .spawn(move || {
-            let result =
-                fetch_and_decode_snapshot(&config, channel, "area").map(|(image, _jpeg)| image);
+            let result = fetch_and_decode_area_snapshot(&config, channel, row_sender);
             let _ = sender.send((channel, result));
         })
         .map_err(|_| "snapshot worker could not start".to_owned())?;
-    Ok(receiver)
+    Ok((receiver, row_receiver))
 }
 
 fn spawn_alarm_snapshot_worker(config: NvrConfig) -> Result<AlarmSnapshotWorker, String> {
@@ -1827,17 +1898,17 @@ fn spawn_history_snapshot_writer() -> Result<
     Ok((request_sender, result_receiver))
 }
 
-fn fetch_and_decode_snapshot(
+fn fetch_and_decode_area_snapshot(
     config: &NvrConfig,
     channel: u32,
-    source: &str,
-) -> Result<(Vec<Rgb565>, Vec<u8>), String> {
+    preview_sender: SyncSender<SnapshotRow>,
+) -> Result<Vec<Rgb565>, String> {
     let download_started = std::time::Instant::now();
-    log::info!("[SNAPSHOT] download started source={source} channel={channel}");
+    log::info!("[SNAPSHOT] download started source=area channel={channel}");
     let jpeg = match nvr::fetch_snapshot(config, channel) {
         Ok(jpeg) => {
             log::info!(
-                "[SNAPSHOT] download complete source={source} channel={channel} bytes={} elapsed_ms={}",
+                "[SNAPSHOT] download complete source=area channel={channel} bytes={} elapsed_ms={}",
                 jpeg.len(),
                 download_started.elapsed().as_millis()
             );
@@ -1845,7 +1916,7 @@ fn fetch_and_decode_snapshot(
         }
         Err(error) => {
             log::warn!(
-                "[SNAPSHOT] download failed source={source} channel={channel} elapsed_ms={} error={error}",
+                "[SNAPSHOT] download failed source=area channel={channel} elapsed_ms={} error={error}",
                 download_started.elapsed().as_millis()
             );
             return Err(error);
@@ -1854,21 +1925,21 @@ fn fetch_and_decode_snapshot(
 
     let decode_started = std::time::Instant::now();
     log::info!(
-        "[SNAPSHOT] JPEG decode started source={source} channel={channel} bytes={}",
+        "[SNAPSHOT] block JPEG decode started source=area channel={channel} bytes={}",
         jpeg.len()
     );
-    match decode_snapshot(&jpeg) {
+    match decode_snapshot_in_blocks(&jpeg, SnapshotOwner::Area(channel), preview_sender) {
         Ok(image) => {
             log::info!(
-                "[SNAPSHOT] JPEG decode complete source={source} channel={channel} pixels={} elapsed_ms={}",
+                "[SNAPSHOT] block JPEG decode complete source=area channel={channel} pixels={} elapsed_ms={}",
                 image.len(),
                 decode_started.elapsed().as_millis()
             );
-            Ok((image, jpeg))
+            Ok(image)
         }
         Err(error) => {
             log::warn!(
-                "[SNAPSHOT] JPEG decode failed source={source} channel={channel} elapsed_ms={} error={error}",
+                "[SNAPSHOT] block JPEG decode failed source=area channel={channel} elapsed_ms={} error={error}",
                 decode_started.elapsed().as_millis()
             );
             Err(error)
@@ -1937,40 +2008,6 @@ fn event_timestamp_ms(event: &pager_dahua::Event) -> u64 {
         })
         .or_else(clock::observed_unix_millis)
         .unwrap_or(0)
-}
-
-fn decode_snapshot(jpeg: &[u8]) -> Result<Vec<Rgb565>, String> {
-    let raster_started = std::time::Instant::now();
-    let (decoded, width, height) = pager_ui::decode_jpeg_scaled_rgb24(
-        jpeg,
-        AREA_IMAGE_WIDTH as u16,
-        AREA_IMAGE_HEIGHT as u16,
-        2 * 1024 * 1024,
-    )
-    .ok_or_else(|| "snapshot JPEG could not be decoded at LCD scale".to_owned())?;
-    log::info!(
-        "[SNAPSHOT] JPEG raster decode complete dimensions={}x{} elapsed_ms={}",
-        width,
-        height,
-        raster_started.elapsed().as_millis()
-    );
-
-    let conversion_started = std::time::Instant::now();
-    let pixels = resize_rgb24_to_rgb565(
-        &decoded,
-        usize::from(width),
-        usize::from(height),
-        AREA_IMAGE_WIDTH as usize,
-        AREA_IMAGE_HEIGHT as usize,
-    )
-    .filter(|pixels| pixels.len() == (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize)
-    .ok_or_else(|| "snapshot JPEG pixel buffer has invalid dimensions".to_owned())?;
-    log::info!(
-        "[SNAPSHOT] RGB565 conversion complete pixels={} elapsed_ms={}",
-        pixels.len(),
-        conversion_started.elapsed().as_millis()
-    );
-    Ok(pixels)
 }
 
 fn decode_snapshot_in_blocks(

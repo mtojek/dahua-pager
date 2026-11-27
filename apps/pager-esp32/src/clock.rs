@@ -82,7 +82,11 @@ pub fn parse_local_timestamp_ms(value: &str) -> Option<u64> {
 }
 
 pub fn display_time() -> String {
-    let Some(seconds) = unix_millis().map(|value| (value / 1_000) as esp_idf_svc::sys::time_t)
+    // A valid RTC clock can survive reboot even though TIME_TRUSTED is a
+    // process-local flag reset on every boot. Match local_minute() so the LCD
+    // can display retained RTC time while the NVR connection is starting.
+    let Some(seconds) =
+        observed_unix_millis().map(|value| (value / 1_000) as esp_idf_svc::sys::time_t)
     else {
         return "--:--".to_owned();
     };

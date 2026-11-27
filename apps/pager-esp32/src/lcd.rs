@@ -267,6 +267,27 @@ impl<'d> Lcd<'d> {
         )
     }
 
+    /// Write one decoded Area Settings row. The editor image starts two pixels
+    /// higher than the alarm/history preview.
+    pub fn render_area_snapshot_row(
+        &mut self,
+        row: usize,
+        pixels: &[Rgb565],
+        transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
+    ) -> Result<(), EspError> {
+        if pixels.len() != AREA_IMAGE_WIDTH as usize || row >= AREA_IMAGE_HEIGHT as usize {
+            return Ok(());
+        }
+        self.write_rgb565_rect(
+            16,
+            34 + row,
+            AREA_IMAGE_WIDTH as usize,
+            1,
+            pixels,
+            transfer_buffer,
+        )
+    }
+
     /// Render the shared UI through a bounded row buffer instead of a full frame buffer.
     pub fn render_ui(
         &mut self,

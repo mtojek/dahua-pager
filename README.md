@@ -23,9 +23,9 @@ Keep `config.local.json` private; it is ignored by Git.
 - Connects to the NVR event stream and reconnects after network loss.
 - Opens **Area Settings** to refresh the camera list and edit each camera's
   32 × 20 detection mask. Saving writes the masks to the local config.
-- Accepts `SmartMotionHuman` Start events only when the detected rectangle
-  intersects that camera's saved mask. Motion events without a person rectangle
-  do not trigger alarms.
+- Accepts `SmartMotionHuman` and `SmartMotionVehicle` Start events only when
+  the detected rectangle intersects that camera's saved mask. Other motion
+  events do not trigger alarms.
 - Shows the NVR snapshot and detected rectangle on the Alarm screen. The still
   is requested after detection and may not be from the exact detection instant.
 - Records accepted alarms and JPEG snapshots in local History. The main screen

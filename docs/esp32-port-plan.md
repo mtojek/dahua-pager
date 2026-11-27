@@ -305,12 +305,13 @@ channels, and snapshots retain the NVR caption.
 
 #### Task 7.1 — Share event and geometry logic
 
-- Share `SmartMotionHuman` parsing, rectangle validation, and alarm logic.
-- Accept a detection only when its human rectangle intersects the saved mask
+- Share `SmartMotionHuman` and `SmartMotionVehicle` parsing, rectangle
+  validation, and alarm logic.
+- Accept a detection only when its object rectangle intersects the saved mask
   for the corresponding camera.
 
 **Success:** host tests cover valid/malformed rectangles, camera matching, and
-mask intersection; non-human motion does not create alarms.
+mask intersection; ordinary motion without object geometry does not create alarms.
 
 #### Task 7.2 — Save and show alarm snapshots
 
@@ -364,7 +365,7 @@ checkout.
 
 #### Task 9.2 — Validate with the real NVR and hardware
 
-- Check heartbeat, `SmartMotionHuman` Start/Stop, mask rejection, Wi-Fi loss,
+- Check heartbeat, human/vehicle Start/Stop, mask rejection, Wi-Fi loss,
   snapshot, ACK, alarm audio, and full SD card.
 - Repeat key checks after a power cycle.
 

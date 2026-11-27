@@ -11,8 +11,8 @@ use esp_idf_svc::{
 };
 use pager_dahua::{
     basic_authorization_header_value, parse_camera_list, parse_channel_titles,
-    parse_event_multipart_boundary, parse_http_date_ms, Auth, Camera, Message, MessageDeadline,
-    MultipartReader, NvrConfig, MAX_SNAPSHOT_BYTES,
+    parse_current_time_response, parse_event_multipart_boundary, parse_http_date_ms, Auth, Camera,
+    Message, MessageDeadline, MultipartReader, NvrConfig, MAX_SNAPSHOT_BYTES,
 };
 use pager_ui::ConnectionStatus;
 use std::{
@@ -23,6 +23,7 @@ use std::{
 };
 
 const EVENTS_PATH: &str = "/cgi-bin/eventManager.cgi?action=attach&codes=%5BAll%5D&heartbeat=5";
+const CURRENT_TIME_PATH: &str = "/cgi-bin/global.cgi?action=getCurrentTime";
 const CAMERA_LIST_PATH: &str = "/cgi-bin/LogicDeviceManager.cgi?action=getCameraAll";
 const CHANNEL_TITLES_PATH: &str = "/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle";
 const SNAPSHOT_PATH: &str = "/cgi-bin/snapshot.cgi?channel=";
@@ -33,6 +34,7 @@ const MAX_HTTP_TIMEOUT_SECS: u64 = 120;
 pub enum NvrUpdate {
     Status(ConnectionStatus),
     Time(u64),
+    LocalTime(String),
     Dropped(u64),
     Message(Message),
 }
@@ -44,6 +46,8 @@ pub struct NvrMonitor {
 impl NvrMonitor {
     pub fn start(config: NvrConfig) -> Result<Self, String> {
         let (sender, updates) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let time_config = config.clone();
+        let time_sender = sender.clone();
         thread::Builder::new()
             .name("dahua-events".to_owned())
             // HTTPS/TLS handshake plus multipart parsing need more than the
@@ -51,6 +55,20 @@ impl NvrMonitor {
             .stack_size(16 * 1024)
             .spawn(move || event_worker(config, sender))
             .map_err(|_| "NVR event worker could not start".to_owned())?;
+        if thread::Builder::new()
+            .name("dahua-clock".to_owned())
+            .stack_size(16 * 1024)
+            .spawn(move || match fetch_current_time(&time_config) {
+                Ok(local_time) => {
+                    log::info!("[TIME] NVR current-time API response received");
+                    let _ = time_sender.send(NvrUpdate::LocalTime(local_time));
+                }
+                Err(error) => log::warn!("[TIME] NVR current-time API request failed: {error}"),
+            })
+            .is_err()
+        {
+            log::warn!("[TIME] NVR current-time worker could not start");
+        }
         Ok(Self { updates })
     }
 
@@ -219,6 +237,12 @@ fn read_api_response(config: &NvrConfig, path: &str) -> Result<Vec<u8>, String> 
     }
     set_body_read_timeout(&connection, config.session_timeout_secs)?;
     read_limited(&mut connection, MAX_API_RESPONSE, "NVR API response")
+}
+
+fn fetch_current_time(config: &NvrConfig) -> Result<String, String> {
+    let body = read_api_response(config, CURRENT_TIME_PATH)?;
+    parse_current_time_response(&body)
+        .ok_or_else(|| "NVR current-time API returned an invalid response".to_owned())
 }
 
 fn set_body_read_timeout(connection: &EspHttpConnection, timeout_secs: u64) -> Result<(), String> {
