@@ -16,8 +16,8 @@ use pager_dahua::{
 use pager_ui::{
     classify_joystick, resize_rgb24_to_rgb565, resize_rgb565_le_block_row, Action, AreaCamera,
     ConnectionStatus, HistoryEntry, JoystickRepeater, Rgb565BlockGeometry, TouchEffect, TouchEvent,
-    TouchGesture, TouchTracker, Ui,
-    AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
+    TouchGesture, TouchTracker, Ui, AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT,
+    AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
 };
 use std::{
     collections::HashMap,
@@ -423,20 +423,17 @@ fn main() {
     let mut previous_connection_status = status_displayed_before_network_start;
     let mut camera_refresh: Option<Receiver<Result<Vec<Camera>, String>>> = None;
     let mut area_snapshot: Option<Receiver<(u32, Result<Vec<Rgb565>, String>)>> = None;
-    let (
-        mut alarm_snapshot_requests,
-        mut alarm_snapshot_results,
-        alarm_snapshot_rows,
-    ) = match config.as_ref() {
-        Some(config) => match spawn_alarm_snapshot_worker(config.nvr.clone()) {
-            Ok((requests, results, rows)) => (Some(requests), Some(results), Some(rows)),
-            Err(error) => {
-                log::error!("[SNAPSHOT] alarm worker could not start: {error}");
-                (None, None, None)
-            }
-        },
-        None => (None, None, None),
-    };
+    let (mut alarm_snapshot_requests, mut alarm_snapshot_results, alarm_snapshot_rows) =
+        match config.as_ref() {
+            Some(config) => match spawn_alarm_snapshot_worker(config.nvr.clone()) {
+                Ok((requests, results, rows)) => (Some(requests), Some(results), Some(rows)),
+                Err(error) => {
+                    log::error!("[SNAPSHOT] alarm worker could not start: {error}");
+                    (None, None, None)
+                }
+            },
+            None => (None, None, None),
+        };
     let mut alarm_history_ids = HashMap::<u64, (u64, u64)>::new();
     let mut history_snapshot_attempt = None::<(u64, Option<String>)>;
     let mut history_snapshot_receiver: Option<(u64, Receiver<Result<Vec<Rgb565>, String>>)> = None;
@@ -563,7 +560,9 @@ fn main() {
                                     &update.pixels,
                                     &mut transfer_buffer,
                                 ) {
-                                    log::error!("[LCD] streaming history row write failed: {error}");
+                                    log::error!(
+                                        "[LCD] streaming history row write failed: {error}"
+                                    );
                                     return;
                                 }
                                 if update.row == 0 {
@@ -1684,12 +1683,8 @@ fn spawn_alarm_snapshot_worker(
         .stack_size(16 * 1024)
         .spawn(move || {
             while let Ok((sequence, channel)) = request_receiver.recv() {
-                let result = fetch_and_decode_alarm_snapshot(
-                    &config,
-                    channel,
-                    sequence,
-                    row_sender.clone(),
-                );
+                let result =
+                    fetch_and_decode_alarm_snapshot(&config, channel, sequence, row_sender.clone());
                 if result_sender.send((sequence, result)).is_err() {
                     break;
                 }
@@ -1885,12 +1880,11 @@ fn decode_snapshot_in_blocks(
         return Err(error);
     }
     if decoder_result != 0 {
-        return Err(format!("Espressif block JPEG decoder error {decoder_result}"));
+        return Err(format!(
+            "Espressif block JPEG decoder error {decoder_result}"
+        ));
     }
-    if image_width == 0
-        || image_height == 0
-        || sink.next_target_row != AREA_IMAGE_HEIGHT as usize
-    {
+    if image_width == 0 || image_height == 0 || sink.next_target_row != AREA_IMAGE_HEIGHT as usize {
         return Err(format!(
             "block JPEG decoder returned incomplete geometry {image_width}x{image_height} rows={}",
             sink.next_target_row
