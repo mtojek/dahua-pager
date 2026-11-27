@@ -13,6 +13,7 @@ use std::sync::{
 };
 
 const SAMPLE_RATE: u32 = pager_core::ALARM_SAMPLE_RATE;
+const ALARM_GAIN: u8 = 2;
 const CYCLE_FRAMES: usize = SAMPLE_RATE as usize * pager_core::ALARM_CYCLE_SECONDS;
 const CHUNK_FRAMES: usize = 128;
 
@@ -44,8 +45,9 @@ impl AlarmAudio {
             .spawn(move || audio_worker(i2s, amplifier_enable, worker_sounding))
             .map_err(|_| "pager audio worker could not start".to_owned())?;
         log::info!(
-            "[AUDIO] MAX98357A alarm output ready; I2S0={} Hz; idle and muted at startup",
-            SAMPLE_RATE
+            "[AUDIO] MAX98357A alarm output ready; I2S0={} Hz; gain={}x; idle and muted at startup",
+            SAMPLE_RATE,
+            ALARM_GAIN
         );
         Ok(Self { sounding })
     }
@@ -98,7 +100,10 @@ fn audio_worker(
         }
 
         for frame in 0..CHUNK_FRAMES {
-            let sample = pager_core::pager_alarm_sample(frame_index + frame);
+            let sample = pager_core::amplify_alarm_sample(
+                pager_core::pager_alarm_sample(frame_index + frame),
+                ALARM_GAIN,
+            );
             samples[frame * 2] = sample;
             samples[frame * 2 + 1] = sample;
         }

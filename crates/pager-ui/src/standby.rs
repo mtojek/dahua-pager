@@ -424,6 +424,22 @@ impl Ui {
         false
     }
 
+    /// Pressing the joystick selects the active row on menu lists.
+    pub fn press_joystick_select(&mut self, pager: &mut Pager) -> Option<Action> {
+        if self.asleep {
+            return None;
+        }
+        let action = match self.screen {
+            Screen::Settings => Some(Action::OpenSelectedSetting),
+            Screen::AreaCameras if self.physical_actions()[3] == Some(Action::SelectAreaCamera) => {
+                Some(Action::SelectAreaCamera)
+            }
+            _ => None,
+        }?;
+        self.apply(action, pager);
+        Some(action)
+    }
+
     fn actions(&self) -> Vec<Action> {
         self.physical_actions().into_iter().flatten().collect()
     }
@@ -2059,6 +2075,30 @@ mod tests {
         assert_eq!(ui.press_action_button(3, &mut pager), Some(Action::Wake));
         assert!(!ui.is_asleep());
         assert_eq!(pager.mode, Mode::Armed);
+    }
+
+    #[test]
+    fn joystick_press_selects_settings_and_area_camera_menu_rows() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        ui.apply(Action::Settings, &mut pager);
+
+        assert_eq!(
+            ui.press_joystick_select(&mut pager),
+            Some(Action::OpenSelectedSetting)
+        );
+        assert_eq!(ui.screen, Screen::AreaCameras);
+
+        assert_eq!(
+            ui.press_joystick_select(&mut pager),
+            Some(Action::SelectAreaCamera)
+        );
+        assert_eq!(ui.screen, Screen::AreaEditor);
+        assert!(ui.cameras()[0].snapshot_loading);
+
+        ui.screen = Screen::AreaCameras;
+        ui.camera_loading = true;
+        assert_eq!(ui.press_joystick_select(&mut pager), None);
     }
 
     #[test]

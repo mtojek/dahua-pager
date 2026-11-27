@@ -4,6 +4,11 @@ pub const QUEUE_LIMIT: usize = 128;
 pub const ALARM_SAMPLE_RATE: u32 = 22_050;
 pub const ALARM_CYCLE_SECONDS: usize = 3;
 
+/// Apply a bounded integer gain to a signed PCM sample without wrapping.
+pub fn amplify_alarm_sample(sample: i16, gain: u8) -> i16 {
+    sample.saturating_mul(i16::from(gain))
+}
+
 /// One sample from the repeating three-burst pager pattern used on both targets.
 pub fn pager_alarm_sample(frame: usize) -> i16 {
     let sample_rate = ALARM_SAMPLE_RATE as usize;
@@ -236,6 +241,14 @@ mod tests {
                 .iter()
                 .all(|sample| *sample == 0)
         );
+    }
+
+    #[test]
+    fn alarm_amplification_increases_level_without_wrapping() {
+        assert_eq!(amplify_alarm_sample(10_000, 2), 20_000);
+        assert_eq!(amplify_alarm_sample(-10_000, 2), -20_000);
+        assert_eq!(amplify_alarm_sample(20_000, 2), i16::MAX);
+        assert_eq!(amplify_alarm_sample(-20_000, 2), i16::MIN);
     }
 
     fn wifi_config(ssid: &str, password: &str) -> String {

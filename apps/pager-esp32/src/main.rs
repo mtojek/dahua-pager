@@ -1459,14 +1459,28 @@ fn main() {
             if button.poll() {
                 if button_index == 0 {
                     let was_asleep = ui.is_asleep();
-                    if ui.press_joystick() {
+                    if was_asleep && ui.press_joystick() {
+                        log::info!("[INPUT] joystick press=wake; screen={:?}", ui.screen);
+                        redraw = true;
+                    } else if let Some(action) = ui.press_joystick_select(&mut pager) {
+                        log::info!("[INPUT] joystick action={action:?}; screen={:?}", ui.screen);
+                        redraw = true;
+                        if matches!(action, Action::OpenSelectedSetting | Action::OpenAreas)
+                            && ui.screen == pager_ui::Screen::AreaCameras
+                        {
+                            camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
+                        }
+                        if action == Action::SelectAreaCamera {
+                            if let Some((result, rows)) =
+                                begin_area_snapshot(&mut ui, config.as_ref())
+                            {
+                                area_snapshot = Some(result);
+                                area_snapshot_rows = Some(rows);
+                            }
+                        }
+                    } else if ui.press_joystick() {
                         log::info!(
-                            "[INPUT] joystick press={}; screen={:?}",
-                            if was_asleep {
-                                "wake"
-                            } else {
-                                "toggle area cell"
-                            },
+                            "[INPUT] joystick press=toggle area cell; screen={:?}",
                             ui.screen
                         );
                         redraw = true;
