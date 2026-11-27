@@ -20,6 +20,22 @@ pub struct EventHistory {
     budget_bytes: u64,
     limit_bytes: u64,
     other_used_bytes: u64,
+    pending_snapshot_bytes: u64,
+}
+
+pub struct SnapshotWritePlan {
+    id: u64,
+    file_name: String,
+    target: PathBuf,
+    temporary: PathBuf,
+    old_file: Option<String>,
+    reserved_bytes: u64,
+}
+
+impl SnapshotWritePlan {
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
 }
 
 impl EventHistory {
@@ -64,6 +80,7 @@ impl EventHistory {
             budget_bytes: total_bytes,
             limit_bytes,
             other_used_bytes,
+            pending_snapshot_bytes: 0,
         };
         if metadata_changed {
             history.save()?;
@@ -140,15 +157,12 @@ impl EventHistory {
         Ok(id)
     }
 
-    pub fn record_snapshot(
+    pub fn prepare_snapshot_write(
         &mut self,
         id: u64,
         timestamp_ms: u64,
-        jpeg: &[u8],
-    ) -> Result<String, String> {
-        if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) || !jpeg.ends_with(&[0xff, 0xd9]) {
-            return Err("snapshot is not a complete JPEG".to_owned());
-        }
+        jpeg_len: usize,
+    ) -> Result<SnapshotWritePlan, String> {
         let index = self
             .entries
             .iter()
@@ -159,48 +173,89 @@ impl EventHistory {
         let (file_name, target, temporary) = loop {
             let file_name = format!("{file_timestamp}.jpg");
             let target = Path::new(SNAPSHOT_DIR).join(&file_name);
-            let temporary = Path::new(SNAPSHOT_DIR).join(format!("{file_name}.tmp"));
+            let temporary = Path::new(SNAPSHOT_DIR).join(format!("{file_timestamp}.jpg.tmp"));
             if !target.exists() && !temporary.exists() {
                 break (file_name, target, temporary);
             }
             file_timestamp = file_timestamp.saturating_add(1);
         };
 
-        self.entries[index].snapshot_file = Some(file_name.clone());
-        if !self.make_room(jpeg.len() as u64, Some(id))? {
-            self.entries[index].snapshot_file = old_file;
-            self.save()?;
+        // Reserve the JPEG plus room for the filename in metadata so multiple
+        // pending writes cannot exceed the configured history budget.
+        let reserved_bytes = (jpeg_len as u64).saturating_add(128);
+        if !self.make_room(reserved_bytes, Some(id))? {
             return Err("history reached 90% of SD capacity".to_owned());
         }
+        self.pending_snapshot_bytes = self.pending_snapshot_bytes.saturating_add(reserved_bytes);
+        Ok(SnapshotWritePlan {
+            id,
+            file_name,
+            target,
+            temporary,
+            old_file,
+            reserved_bytes,
+        })
+    }
 
+    pub fn write_snapshot_file(plan: &SnapshotWritePlan, jpeg: &[u8]) -> Result<(), String> {
+        if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) || !jpeg.ends_with(&[0xff, 0xd9]) {
+            return Err("snapshot is not a complete JPEG".to_owned());
+        }
         let write_result = (|| {
-            let mut file = File::create(&temporary)
+            let mut file = File::create(&plan.temporary)
                 .map_err(|_| "could not create temporary snapshot file".to_owned())?;
             file.write_all(jpeg)
                 .map_err(|_| "snapshot write failed".to_owned())?;
             file.sync_all()
                 .map_err(|_| "snapshot flush failed".to_owned())?;
-            fs::rename(&temporary, &target)
+            fs::rename(&plan.temporary, &plan.target)
                 .map_err(|_| "snapshot could not be finalized".to_owned())?;
-            self.save()?;
-            Ok::<(), String>(())
+            Ok(())
         })();
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&temporary);
-            let _ = fs::remove_file(&target);
-            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
-                entry.snapshot_file = old_file;
+        if write_result.is_err() {
+            let _ = fs::remove_file(&plan.temporary);
+            let _ = fs::remove_file(&plan.target);
+        }
+        write_result
+    }
+
+    pub fn finish_snapshot_write(
+        &mut self,
+        plan: SnapshotWritePlan,
+        write_result: Result<(), String>,
+    ) -> Result<String, String> {
+        self.pending_snapshot_bytes = self
+            .pending_snapshot_bytes
+            .saturating_sub(plan.reserved_bytes);
+        write_result?;
+
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == plan.id) else {
+            let _ = fs::remove_file(&plan.target);
+            return Err("history entry expired before its snapshot was attached".to_owned());
+        };
+        let old_file = entry.snapshot_file.replace(plan.file_name.clone());
+        if let Err(error) = self.save() {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == plan.id) {
+                entry.snapshot_file = old_file.clone();
             }
             let _ = self.save();
+            let _ = fs::remove_file(&plan.target);
             return Err(error);
+        }
+        if let Some(old_file) = old_file.or(plan.old_file) {
+            if old_file != plan.file_name {
+                if let Ok(path) = Self::snapshot_path(&old_file) {
+                    let _ = fs::remove_file(path);
+                }
+            }
         }
         log::info!(
             "[STORAGE] history snapshot saved size={} bytes; history used={:.2}/{:.2} MiB",
-            jpeg.len(),
+            file_size(&plan.target)?,
             self.usage_bytes()? as f64 / 1_048_576.0,
             self.budget_bytes as f64 / 1_048_576.0
         );
-        Ok(file_name)
+        Ok(plan.file_name)
     }
 
     pub fn snapshot_path(file_name: &str) -> Result<PathBuf, String> {
@@ -223,6 +278,7 @@ impl EventHistory {
                 .other_used_bytes
                 .saturating_add(self.usage_bytes()?.saturating_sub(current_metadata_size))
                 .saturating_add(metadata_size)
+                .saturating_add(self.pending_snapshot_bytes)
                 .saturating_add(additional);
             if projected <= self.limit_bytes {
                 return Ok(true);
@@ -261,7 +317,7 @@ impl EventHistory {
             fs::rename(current, backup)
                 .map_err(|_| "could not preserve previous history metadata".to_owned())?;
         }
-        if let Err(_) = fs::rename(temporary, current) {
+        if fs::rename(temporary, current).is_err() {
             if backup.exists() {
                 let _ = fs::rename(backup, current);
             }

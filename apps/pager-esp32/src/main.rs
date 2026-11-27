@@ -21,7 +21,7 @@ use pager_ui::{
 };
 use std::{
     collections::HashMap,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     thread,
 };
 
@@ -39,6 +39,19 @@ struct SnapshotRow {
     pixels: Vec<Rgb565>,
     elapsed_ms: u128,
 }
+
+type AreaSnapshotResult = (u32, Result<Vec<Rgb565>, String>);
+type HistorySnapshotResult = Result<Vec<Rgb565>, String>;
+type PendingHistorySnapshot = (u64, Receiver<HistorySnapshotResult>);
+type AlarmSnapshotRequest = (u64, u32);
+type AlarmSnapshotResult = (u64, Result<(Vec<Rgb565>, Vec<u8>), String>);
+type AlarmSnapshotWorker = (
+    SyncSender<AlarmSnapshotRequest>,
+    Receiver<AlarmSnapshotResult>,
+    Receiver<SnapshotRow>,
+);
+type SnapshotSaveRequest = (u64, history::SnapshotWritePlan, Vec<u8>);
+type SnapshotSaveResult = (u64, history::SnapshotWritePlan, Result<(), String>);
 
 struct JpegBlockSink {
     owner: SnapshotOwner,
@@ -422,7 +435,7 @@ fn main() {
     let mut nvr_dropped_messages = 0_u64;
     let mut previous_connection_status = status_displayed_before_network_start;
     let mut camera_refresh: Option<Receiver<Result<Vec<Camera>, String>>> = None;
-    let mut area_snapshot: Option<Receiver<(u32, Result<Vec<Rgb565>, String>)>> = None;
+    let mut area_snapshot: Option<Receiver<AreaSnapshotResult>> = None;
     let (mut alarm_snapshot_requests, mut alarm_snapshot_results, alarm_snapshot_rows) =
         match config.as_ref() {
             Some(config) => match spawn_alarm_snapshot_worker(config.nvr.clone()) {
@@ -434,9 +447,21 @@ fn main() {
             },
             None => (None, None, None),
         };
+    let (mut history_snapshot_save_requests, mut history_snapshot_save_results) =
+        if event_history.is_some() {
+            match spawn_history_snapshot_writer() {
+                Ok((requests, results)) => (Some(requests), Some(results)),
+                Err(error) => {
+                    log::error!("[HISTORY] snapshot writer could not start: {error}");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
     let mut alarm_history_ids = HashMap::<u64, (u64, u64)>::new();
     let mut history_snapshot_attempt = None::<(u64, Option<String>)>;
-    let mut history_snapshot_receiver: Option<(u64, Receiver<Result<Vec<Rgb565>, String>>)> = None;
+    let mut history_snapshot_receiver: Option<PendingHistorySnapshot> = None;
     let mut history_snapshot_rows: Option<Receiver<SnapshotRow>> = None;
     let mut previous_sounding = false;
 
@@ -817,9 +842,7 @@ fn main() {
                             }
                             let snapshot_queued =
                                 alarm_snapshot_requests.as_ref().is_some_and(|sender| {
-                                    sender
-                                        .try_send((sequence, u32::from(event.channel) + 1))
-                                        .is_ok()
+                                    sender.try_send((sequence, event.channel + 1)).is_ok()
                                 });
                             if !snapshot_queued {
                                 if let Some((history_id, _)) = alarm_history_ids.remove(&sequence) {
@@ -1051,35 +1074,76 @@ fn main() {
                 match receiver.try_recv() {
                     Ok((sequence, Ok((image, jpeg)))) => {
                         if let Some((history_id, timestamp_ms)) =
-                            alarm_history_ids.remove(&sequence)
+                            alarm_history_ids.get(&sequence).copied()
                         {
-                            let result = match (event_history.as_mut(), storage.as_ref()) {
-                                (Some(history), Some(storage)) => storage.with_activity(
-                                    &mut status_leds,
-                                    || {
+                            let plan = match (event_history.as_mut(), storage.as_ref()) {
+                                (Some(history), Some(storage)) => {
+                                    storage.with_activity(&mut status_leds, || {
                                         history.refresh_capacity(storage)?;
-                                        let file_name = history.record_snapshot(history_id, timestamp_ms, &jpeg)?;
-                                        if let Err(error) = history.refresh_capacity(storage) {
-                                            log::warn!("[STORAGE] post-snapshot capacity refresh failed: {error}");
-                                        }
-                                        Ok(file_name)
-                                    },
-                                ),
+                                        history.prepare_snapshot_write(
+                                            history_id,
+                                            timestamp_ms,
+                                            jpeg.len(),
+                                        )
+                                    })
+                                }
                                 _ => Err("SD history is unavailable".to_owned()),
                             };
-                            if let Some(history) = &event_history {
-                                ui.retain_history_ids(&history.entry_ids());
-                            }
-                            match result {
-                                Ok(file_name) => {
-                                    ui.set_history_snapshot_file(history_id, file_name);
-                                    log::info!(
-                                        "[HISTORY] snapshot attached to event id={history_id}"
-                                    );
+                            match (plan, &history_snapshot_save_requests) {
+                                (Ok(plan), Some(sender)) => {
+                                    let file_name = plan.file_name().to_owned();
+                                    match sender.try_send((sequence, plan, jpeg)) {
+                                        Ok(()) => {
+                                            if let Err(error) =
+                                                status_leds.set_storage_activity(true)
+                                            {
+                                                log::error!("[LED] {error}");
+                                            }
+                                            log::info!(
+                                                "[HISTORY] snapshot SD write queued event={history_id} file={file_name}"
+                                            );
+                                        }
+                                        Err(TrySendError::Full((_, plan, _))) => {
+                                            if let Some(history) = event_history.as_mut() {
+                                                let _ = history.finish_snapshot_write(
+                                                    plan,
+                                                    Err("snapshot writer queue is full".to_owned()),
+                                                );
+                                            }
+                                            alarm_history_ids.remove(&sequence);
+                                            ui.set_history_snapshot_failed(history_id);
+                                            log::error!("[HISTORY] snapshot writer queue is full");
+                                        }
+                                        Err(TrySendError::Disconnected((_, plan, _))) => {
+                                            if let Some(history) = event_history.as_mut() {
+                                                let _ = history.finish_snapshot_write(
+                                                    plan,
+                                                    Err("snapshot writer stopped".to_owned()),
+                                                );
+                                            }
+                                            alarm_history_ids.remove(&sequence);
+                                            ui.set_history_snapshot_failed(history_id);
+                                            history_snapshot_save_requests = None;
+                                            history_snapshot_save_results = None;
+                                            log::error!("[HISTORY] snapshot writer stopped");
+                                        }
+                                    }
                                 }
-                                Err(error) => {
+                                (Ok(plan), None) => {
+                                    if let Some(history) = event_history.as_mut() {
+                                        let _ = history.finish_snapshot_write(
+                                            plan,
+                                            Err("snapshot writer is unavailable".to_owned()),
+                                        );
+                                    }
+                                    alarm_history_ids.remove(&sequence);
                                     ui.set_history_snapshot_failed(history_id);
-                                    log::error!("[HISTORY] snapshot could not be saved: {error}");
+                                    log::error!("[HISTORY] snapshot writer is unavailable");
+                                }
+                                (Err(error), _) => {
+                                    alarm_history_ids.remove(&sequence);
+                                    ui.set_history_snapshot_failed(history_id);
+                                    log::error!("[HISTORY] snapshot could not be queued: {error}");
                                 }
                             }
                         }
@@ -1116,6 +1180,58 @@ fn main() {
         if alarm_snapshot_worker_disconnected {
             alarm_snapshot_requests = None;
             alarm_snapshot_results = None;
+        }
+
+        if let Some(receiver) = &history_snapshot_save_results {
+            loop {
+                match receiver.try_recv() {
+                    Ok((sequence, plan, write_result)) => {
+                        let history_id = alarm_history_ids.remove(&sequence).map(|(id, _)| id);
+                        let result = match event_history.as_mut() {
+                            Some(history) => match storage.as_ref() {
+                                Some(storage) => storage.with_activity(&mut status_leds, || {
+                                    let file_name =
+                                        history.finish_snapshot_write(plan, write_result)?;
+                                    if let Err(error) = history.refresh_capacity(storage) {
+                                        log::warn!("[STORAGE] post-snapshot capacity refresh failed: {error}");
+                                    }
+                                    Ok(file_name)
+                                }),
+                                None => history.finish_snapshot_write(plan, write_result),
+                            },
+                            None => Err("SD history is unavailable".to_owned()),
+                        };
+                        if storage.is_none() {
+                            let _ = status_leds.set_storage_activity(false);
+                        }
+                        if let Some(history_id) = history_id {
+                            if let Some(history) = &event_history {
+                                ui.retain_history_ids(&history.entry_ids());
+                            }
+                            match result {
+                                Ok(file_name) => {
+                                    ui.set_history_snapshot_file(history_id, file_name);
+                                    log::info!(
+                                        "[HISTORY] snapshot attached to event id={history_id}"
+                                    );
+                                }
+                                Err(error) => {
+                                    ui.set_history_snapshot_failed(history_id);
+                                    log::error!("[HISTORY] snapshot could not be saved: {error}");
+                                }
+                            }
+                            redraw = true;
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        history_snapshot_save_requests = None;
+                        history_snapshot_save_results = None;
+                        log::error!("[HISTORY] snapshot writer result channel disconnected");
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
         }
 
         let sounding = pager.sounding();
@@ -1625,7 +1741,7 @@ fn begin_camera_refresh(
 fn begin_area_snapshot(
     ui: &mut Ui,
     config: Option<&Config>,
-) -> Option<Receiver<(u32, Result<Vec<Rgb565>, String>)>> {
+) -> Option<Receiver<AreaSnapshotResult>> {
     let channel = ui
         .cameras()
         .get(ui.selected_camera())
@@ -1643,7 +1759,7 @@ fn begin_area_snapshot(
 fn spawn_area_snapshot(
     config: NvrConfig,
     channel: u32,
-) -> Result<Receiver<(u32, Result<Vec<Rgb565>, String>)>, String> {
+) -> Result<Receiver<AreaSnapshotResult>, String> {
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("area-snapshot".to_owned())
@@ -1657,16 +1773,7 @@ fn spawn_area_snapshot(
     Ok(receiver)
 }
 
-fn spawn_alarm_snapshot_worker(
-    config: NvrConfig,
-) -> Result<
-    (
-        SyncSender<(u64, u32)>,
-        Receiver<(u64, Result<(Vec<Rgb565>, Vec<u8>), String>)>,
-        Receiver<SnapshotRow>,
-    ),
-    String,
-> {
+fn spawn_alarm_snapshot_worker(config: NvrConfig) -> Result<AlarmSnapshotWorker, String> {
     let (request_sender, request_receiver) = mpsc::sync_channel::<(u64, u32)>(8);
     let (result_sender, result_receiver) = mpsc::sync_channel(1);
     let (row_sender, row_receiver) = mpsc::sync_channel(2);
@@ -1684,6 +1791,40 @@ fn spawn_alarm_snapshot_worker(
         })
         .map_err(|_| "alarm snapshot worker could not start".to_owned())?;
     Ok((request_sender, result_receiver, row_receiver))
+}
+
+fn spawn_history_snapshot_writer() -> Result<
+    (
+        SyncSender<SnapshotSaveRequest>,
+        Receiver<SnapshotSaveResult>,
+    ),
+    String,
+> {
+    let (request_sender, request_receiver) = mpsc::sync_channel::<SnapshotSaveRequest>(2);
+    let (result_sender, result_receiver) = mpsc::sync_channel::<SnapshotSaveResult>(2);
+    thread::Builder::new()
+        .name("history-snapshot-writer".to_owned())
+        .stack_size(8 * 1024)
+        .spawn(move || {
+            while let Ok((sequence, plan, jpeg)) = request_receiver.recv() {
+                let started_at = std::time::Instant::now();
+                log::info!(
+                    "[HISTORY] snapshot SD write started sequence={sequence} bytes={}",
+                    jpeg.len()
+                );
+                let result = history::EventHistory::write_snapshot_file(&plan, &jpeg);
+                log::info!(
+                    "[HISTORY] snapshot SD write {} sequence={sequence} elapsed_ms={}",
+                    if result.is_ok() { "complete" } else { "failed" },
+                    started_at.elapsed().as_millis()
+                );
+                if result_sender.send((sequence, plan, result)).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|_| "history snapshot writer could not start".to_owned())?;
+    Ok((request_sender, result_receiver))
 }
 
 fn fetch_and_decode_snapshot(
