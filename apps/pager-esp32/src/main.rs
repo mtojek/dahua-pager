@@ -69,14 +69,6 @@ unsafe extern "C" {
         image_width: *mut u16,
         image_height: *mut u16,
     ) -> i32;
-    fn pager_jpeg_decode_scaled(
-        jpeg: *const u8,
-        jpeg_length: usize,
-        callback: JpegBlockCallback,
-        context: *mut std::ffi::c_void,
-        image_width: *mut u16,
-        image_height: *mut u16,
-    ) -> i32;
 }
 
 unsafe extern "C" fn jpeg_block_ready(
@@ -160,64 +152,6 @@ unsafe extern "C" fn jpeg_block_ready(
                 return false;
             }
         }
-        true
-    }));
-    result.unwrap_or_default()
-}
-
-unsafe extern "C" fn jpeg_scaled_image_ready(
-    pixels: *const u8,
-    length: usize,
-    width: u16,
-    height: u16,
-    y: u16,
-    context: *mut std::ffi::c_void,
-) -> bool {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if pixels.is_null() || context.is_null() || y != 0 {
-            return false;
-        }
-        // SAFETY: The C bridge owns a live full-frame output buffer and calls
-        // this callback synchronously before freeing that buffer.
-        let sink = unsafe { &mut *context.cast::<JpegBlockSink>() };
-        let source_width = usize::from(width);
-        let source_height = usize::from(height);
-        let row_bytes = source_width.saturating_mul(2);
-        if source_width == 0
-            || source_height == 0
-            || row_bytes == 0
-            || length != row_bytes.saturating_mul(source_height)
-        {
-            sink.callback_error = Some("scaled JPEG decoder returned invalid geometry".to_owned());
-            return false;
-        }
-        let source = unsafe { std::slice::from_raw_parts(pixels, length) };
-        let target_width = AREA_IMAGE_WIDTH as usize;
-        let target_height = AREA_IMAGE_HEIGHT as usize;
-
-        for target_y in 0..target_height {
-            let Some(output_row) = resize_rgb565_le_block_row(
-                source,
-                Rgb565BlockGeometry {
-                    source_width,
-                    source_height,
-                    block_y: 0,
-                    block_height: source_height,
-                    target_width,
-                    target_height,
-                    target_y,
-                },
-            )
-            .filter(|row| row.len() == target_width) else {
-                sink.callback_error = Some("scaled JPEG output resize failed".to_owned());
-                return false;
-            };
-            let image_offset = target_y * target_width;
-            sink.image[image_offset..image_offset + target_width].copy_from_slice(&output_row);
-        }
-        sink.source_width = source_width;
-        sink.source_height = source_height;
-        sink.next_target_row = target_height;
         true
     }));
     result.unwrap_or_default()
@@ -1290,26 +1224,14 @@ fn main() {
                                                 );
                                                 let decode_started = std::time::Instant::now();
                                                 log::info!(
-                                                    "[SNAPSHOT] scaled JPEG decode started source=history id={history_id} bytes={}",
+                                                    "[SNAPSHOT] block JPEG decode started source=history id={history_id} bytes={}",
                                                     jpeg.len()
                                                 );
-                                                let result = match decode_snapshot_scaled(
+                                                let result = decode_snapshot_in_blocks(
                                                     &jpeg,
                                                     SnapshotOwner::History(history_id),
                                                     row_sender.clone(),
-                                                ) {
-                                                    Ok(image) => Ok(image),
-                                                    Err(scale_error) => {
-                                                        log::warn!(
-                                                            "[SNAPSHOT] scaled decode unavailable source=history id={history_id}; using block decoder: {scale_error}"
-                                                        );
-                                                        decode_snapshot_in_blocks(
-                                                            &jpeg,
-                                                            SnapshotOwner::History(history_id),
-                                                            row_sender.clone(),
-                                                        )
-                                                    }
-                                                };
+                                                );
                                                 match &result {
                                                     Ok(image) => log::info!(
                                                         "[SNAPSHOT] JPEG decode complete source=history id={history_id} pixels={} elapsed_ms={}",
@@ -1836,27 +1758,28 @@ fn fetch_and_decode_alarm_snapshot(
 
     let decode_started = std::time::Instant::now();
     log::info!(
-        "[SNAPSHOT] scaled JPEG decode started source=alarm channel={channel} bytes={}",
+        "[SNAPSHOT] block JPEG decode started source=alarm channel={channel} bytes={}",
         jpeg.len()
     );
-    let image = match decode_snapshot_scaled(
+    let image = match decode_snapshot_in_blocks(
         &jpeg,
         SnapshotOwner::Alarm(sequence),
-        preview_sender.clone(),
+        preview_sender,
     ) {
         Ok(image) => {
             log::info!(
-                "[SNAPSHOT] scaled JPEG decode complete source=alarm channel={channel} pixels={} elapsed_ms={}",
+                "[SNAPSHOT] block JPEG decode complete source=alarm channel={channel} pixels={} elapsed_ms={}",
                 image.len(),
                 decode_started.elapsed().as_millis()
             );
             image
         }
-        Err(scale_error) => {
+        Err(error) => {
             log::warn!(
-                "[SNAPSHOT] scaled decode unavailable source=alarm channel={channel}; using block decoder: {scale_error}"
+                "[SNAPSHOT] block JPEG decode failed source=alarm channel={channel} elapsed_ms={} error={error}",
+                decode_started.elapsed().as_millis()
             );
-            decode_snapshot_in_blocks(&jpeg, SnapshotOwner::Alarm(sequence), preview_sender)?
+            return Err(error);
         }
     };
     Ok((image, jpeg))
@@ -1973,93 +1896,6 @@ fn decode_snapshot_in_blocks(
         AREA_IMAGE_HEIGHT
     );
     Ok(sink.image)
-}
-
-fn decode_snapshot_scaled(
-    jpeg: &[u8],
-    owner: SnapshotOwner,
-    sender: SyncSender<SnapshotRow>,
-) -> Result<Vec<Rgb565>, String> {
-    if jpeg.is_empty() || jpeg.len() > i32::MAX as usize {
-        return Err("JPEG input size is outside the decoder limit".to_owned());
-    }
-
-    let started_at = std::time::Instant::now();
-    let sink = Box::new(JpegBlockSink {
-        owner,
-        sender,
-        source_width: 0,
-        source_height: 0,
-        next_target_row: 0,
-        image: vec![Rgb565::BLACK; (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize],
-        callback_error: None,
-        started_at,
-    });
-    let sink_pointer = Box::into_raw(sink);
-    let mut image_width = 0_u16;
-    let mut image_height = 0_u16;
-    // SAFETY: the JPEG slice and boxed callback context stay alive for the
-    // synchronous C decode call. The C bridge calls back only during that call.
-    let decoder_result = unsafe {
-        pager_jpeg_decode_scaled(
-            jpeg.as_ptr(),
-            jpeg.len(),
-            jpeg_scaled_image_ready,
-            sink_pointer.cast(),
-            &mut image_width,
-            &mut image_height,
-        )
-    };
-    // SAFETY: ownership of the box was transferred above and the C function
-    // does not retain the callback context after it returns.
-    let mut sink = unsafe { Box::from_raw(sink_pointer) };
-    if let Some(error) = sink.callback_error.take() {
-        return Err(error);
-    }
-    if decoder_result != 0 {
-        return Err(format!(
-            "Espressif scaled JPEG decoder error {decoder_result}"
-        ));
-    }
-    if image_width == 0
-        || image_height == 0
-        || sink.source_width != usize::from(image_width)
-        || sink.source_height != usize::from(image_height)
-        || sink.next_target_row != AREA_IMAGE_HEIGHT as usize
-    {
-        return Err(format!(
-            "scaled JPEG decoder returned incomplete geometry {image_width}x{image_height} rows={}",
-            sink.next_target_row
-        ));
-    }
-
-    let elapsed_ms = started_at.elapsed().as_millis();
-    log::info!(
-        "[SNAPSHOT] scaled JPEG raster complete source={}x{}; LCD output={}x{} elapsed_ms={elapsed_ms}",
-        image_width,
-        image_height,
-        AREA_IMAGE_WIDTH,
-        AREA_IMAGE_HEIGHT
-    );
-
-    let JpegBlockSink {
-        owner,
-        sender,
-        image,
-        ..
-    } = *sink;
-    let row_width = AREA_IMAGE_WIDTH as usize;
-    for (row, pixels) in image.chunks_exact(row_width).enumerate() {
-        sender
-            .send(SnapshotRow {
-                owner,
-                row,
-                pixels: pixels.to_vec(),
-                elapsed_ms,
-            })
-            .map_err(|_| "snapshot preview receiver disconnected".to_owned())?;
-    }
-    Ok(image)
 }
 
 fn persist_areas(
