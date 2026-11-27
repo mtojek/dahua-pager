@@ -702,16 +702,16 @@ impl Ui {
         if row >= AREA_IMAGE_HEIGHT as usize
             || pixels.len() != AREA_IMAGE_WIDTH as usize
             || self.history_loading != Some(id)
-            || !self
+            || self
                 .selected_history_entry()
-                .is_some_and(|entry| entry.id == id)
+                .is_none_or(|entry| entry.id != id)
         {
             return;
         }
-        if !self
+        if self
             .history_image
             .as_ref()
-            .is_some_and(|(image_id, _)| *image_id == id)
+            .is_none_or(|(image_id, _)| *image_id != id)
         {
             self.history_image = Some((
                 id,
