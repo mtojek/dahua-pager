@@ -59,6 +59,9 @@ are additional reliability validation, not unimplemented port tasks.
   detections. The repeating alarm lasts at most five minutes per episode.
 - ACK confirms all alarms received before the action and stops current sound.
   It does not change the mode or clear history.
+- After 60 seconds without user activity, the ESP32 display sleeps using the
+  manual Sleep behavior. Buttons or touch wake it without triggering the
+  button's normal action.
 - Alarm and History snapshots come from the NVR after detection; they may show
   a later frame. The original NVR image caption is preserved.
 - The red status LED stays on in ARMED and is off in MUTED and DISARMED. The

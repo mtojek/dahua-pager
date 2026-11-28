@@ -303,6 +303,16 @@ impl Ui {
     pub fn wake_if_asleep(&mut self) -> bool {
         std::mem::replace(&mut self.asleep, false)
     }
+
+    /// Blank the display without changing the current screen or pager state.
+    pub fn sleep_display(&mut self) -> bool {
+        if self.asleep {
+            return false;
+        }
+        self.asleep = true;
+        self.focus = None;
+        true
+    }
     pub fn physical_actions(&self) -> [Option<Action>; 4] {
         if self.asleep {
             return [Some(Action::Wake); 4];
@@ -480,8 +490,7 @@ impl Ui {
                 self.alarm_acknowledged = true;
             }
             Action::Sleep => {
-                self.asleep = true;
-                self.focus = None;
+                self.sleep_display();
             }
             Action::CycleMode => pager.set_mode(match pager.mode {
                 Mode::Armed => Mode::Muted,
@@ -2478,6 +2487,26 @@ mod tests {
             assert_eq!(pager.sounding(), sounding);
             assert_eq!(ui.screen, Screen::Standby);
         }
+    }
+
+    #[test]
+    fn display_can_sleep_from_any_screen_without_changing_alarm_state() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        pager.set_mode(Mode::Armed);
+        pager.detect(0, 0);
+        ui.screen = Screen::History;
+        ui.sleep_display();
+
+        assert!(ui.is_asleep());
+        assert_eq!(ui.screen, Screen::History);
+        assert_eq!(pager.mode, Mode::Armed);
+        assert!(pager.sounding());
+
+        assert!(ui.wake_if_asleep());
+        assert!(!ui.is_asleep());
+        assert_eq!(ui.screen, Screen::History);
+        assert!(pager.sounding());
     }
 
     #[test]

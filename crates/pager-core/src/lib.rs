@@ -3,6 +3,31 @@ pub const AUDIO_LIMIT_MS: u64 = 300_000;
 pub const QUEUE_LIMIT: usize = 128;
 pub const ALARM_SAMPLE_RATE: u32 = 22_050;
 pub const ALARM_CYCLE_SECONDS: usize = 3;
+pub const DISPLAY_IDLE_TIMEOUT_MS: u64 = 60_000;
+
+/// Tracks user activity against a monotonic millisecond clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InactivityTimer {
+    timeout_ms: u64,
+    last_activity_ms: u64,
+}
+
+impl InactivityTimer {
+    pub fn new(timeout_ms: u64, now_ms: u64) -> Self {
+        Self {
+            timeout_ms,
+            last_activity_ms: now_ms,
+        }
+    }
+
+    pub fn record_activity(&mut self, now_ms: u64) {
+        self.last_activity_ms = now_ms;
+    }
+
+    pub fn has_timed_out(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_activity_ms) >= self.timeout_ms
+    }
+}
 
 /// Converts sampled button levels into debounced state transitions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,6 +336,18 @@ mod tests {
         assert_eq!(button.sample(false, 89), None);
         assert_eq!(button.sample(false, 90), Some(false));
         assert!(!button.stable_pressed());
+    }
+
+    #[test]
+    fn inactivity_timer_resets_on_activity_and_expires_after_timeout() {
+        let mut timer = InactivityTimer::new(DISPLAY_IDLE_TIMEOUT_MS, 100);
+        assert!(!timer.has_timed_out(60_099));
+        assert!(timer.has_timed_out(60_100));
+
+        timer.record_activity(60_100);
+        assert!(!timer.has_timed_out(120_099));
+        assert!(timer.has_timed_out(120_100));
+        assert!(!timer.has_timed_out(1));
     }
 
     #[test]

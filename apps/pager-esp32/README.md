@@ -6,18 +6,20 @@ while ARMED and lights green during SD file reads and writes. It initializes
 the ILI9488 480x320 LCD and renders the shared pager UI using a bounded row
 buffer. The four action buttons and joystick navigate the UI. Touch taps open
 Settings and camera rows, and a touch drag paints the area mask after its
-snapshot loads. Touch wakes a sleeping display without activating the tap.
-Button sounds are currently disabled.
+snapshot loads. Touch wakes a sleeping display without activating the tap. After
+60 seconds without user input, the display sleeps using the same backlight-off
+behavior; a physical button or touch wakes it. Button sounds are currently
+disabled.
 The firmware opens the Dahua HTTPS event stream after Wi-Fi is online, handles
 Basic and Digest authentication, parses the shared multipart protocol, and
 retries failed streams with bounded backoff. The standby screen shows the same
 NVR connection states as macOS. Opening Area Settings refreshes the enabled
 camera list from the NVR, loads snapshots for editing, and saves masks to the
-SD configuration. Valid human-start events are checked against saved masks,
-shown in Alarm, and saved with their JPEG snapshots in History. History images
-are loaded from SD only when selected. The history cap is 90% of the card's
-FAT capacity. The MAX98357A alarm tone runs independently of the UI and stops
-when the alarm is acknowledged; button sounds remain disabled.
+SD configuration. Human and vehicle Start events trigger alarms when their
+rectangles intersect a saved mask; alarm JPEGs are also saved in History.
+History images are loaded from SD only when selected. The history cap is 90% of
+the card's FAT capacity. The MAX98357A alarm tone runs independently of the UI
+and stops when the alarm is acknowledged; button sounds remain disabled.
 Alarm JPEGs use Espressif's block decoder to send decoded rows to the LCD while
 the remaining image is still being decoded. Unsupported JPEGs fall back to the
 Rust decoder.

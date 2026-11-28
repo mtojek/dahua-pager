@@ -9,7 +9,7 @@ mod storage;
 mod wifi;
 
 use embedded_graphics::{pixelcolor::Rgb565, prelude::RgbColor};
-use pager_core::{Pager, Rectangle};
+use pager_core::{InactivityTimer, Pager, Rectangle, DISPLAY_IDLE_TIMEOUT_MS};
 use pager_dahua::{
     Camera, CameraSettings, Config, DetectionKind, NvrConfig, ScheduleSettings, MAX_SNAPSHOT_BYTES,
 };
@@ -503,6 +503,7 @@ fn main() {
     let started_at = std::time::Instant::now();
     let mut last_heartbeat = started_at;
     let mut last_axis_read = started_at;
+    let mut inactivity_timer = InactivityTimer::new(DISPLAY_IDLE_TIMEOUT_MS, 0);
     let mut joystick_repeater = JoystickRepeater::default();
     let mut touch_tracker = TouchTracker::default();
     let mut touch_gesture = TouchGesture::default();
@@ -534,6 +535,7 @@ fn main() {
         previous_connection_status = connection_status;
 
         while let Ok(button_press) = button_events.try_recv() {
+            inactivity_timer.record_activity(started_at.elapsed().as_millis() as u64);
             if !button_press.acknowledged_alarm {
                 pending_button_events.push_back(button_press);
                 continue;
@@ -894,6 +896,8 @@ fn main() {
                             now_ms,
                             Some(rectangle),
                         ) {
+                            inactivity_timer
+                                .record_activity(started_at.elapsed().as_millis() as u64);
                             ui.sync_alarms(&pager);
                             acknowledge_available.store(
                                 ui.physical_actions()[2] == Some(Action::Acknowledge)
@@ -1015,6 +1019,7 @@ fn main() {
                 if let Some(sequence) =
                     pager.detect_with_rectangle(channel, now_ms, Some(rectangle))
                 {
+                    inactivity_timer.record_activity(started_at.elapsed().as_millis() as u64);
                     ui.sync_alarms(&pager);
                     acknowledge_available.store(
                         ui.physical_actions()[2] == Some(Action::Acknowledge)
@@ -1561,6 +1566,7 @@ fn main() {
                 button_press.accepted_at.elapsed().as_millis()
             );
             if button_index == 0 {
+                inactivity_timer.record_activity(started_at.elapsed().as_millis() as u64);
                 let was_asleep = ui.is_asleep();
                 if was_asleep && ui.press_joystick() {
                     log::info!("[INPUT] joystick press=wake; screen={:?}", ui.screen);
@@ -1592,6 +1598,7 @@ fn main() {
                 let previous_screen = ui.screen;
                 let previous_asleep = ui.is_asleep();
                 if let Some(action) = ui.press_action_button(physical_index, &mut pager) {
+                    inactivity_timer.record_activity(started_at.elapsed().as_millis() as u64);
                     log::info!(
                         "[INPUT] BTN{} action={action:?}; screen={previous_screen:?}->{:?}; asleep={previous_asleep}->{}",
                         physical_index + 1,
@@ -1658,6 +1665,7 @@ fn main() {
         match display.poll_touch() {
             Ok(position) => {
                 if let Some(event) = touch_tracker.poll(position) {
+                    inactivity_timer.record_activity(started_at.elapsed().as_millis() as u64);
                     let effect = touch_gesture.apply(event, &mut ui, &mut pager);
                     match effect {
                         TouchEffect::None => {}
@@ -1718,6 +1726,9 @@ fn main() {
             let direction =
                 classify_joystick(current_x, current_y, joystick_center.0, joystick_center.1);
             let now_ms = started_at.elapsed().as_millis() as u64;
+            if direction.is_some() {
+                inactivity_timer.record_activity(now_ms);
+            }
             if let Some(direction) = joystick_repeater.poll(direction, now_ms) {
                 if ui.joystick_move(direction, &mut pager) {
                     log::info!(
@@ -1729,6 +1740,17 @@ fn main() {
             }
 
             last_axis_read = std::time::Instant::now();
+        }
+
+        let idle_now_ms = started_at.elapsed().as_millis() as u64;
+        if !ui.is_asleep() && inactivity_timer.has_timed_out(idle_now_ms) {
+            if ui.sleep_display() {
+                log::info!(
+                    "[POWER] display sleeping after {} seconds without user activity",
+                    DISPLAY_IDLE_TIMEOUT_MS / 1_000
+                );
+                redraw = true;
+            }
         }
 
         if let Err(error) = status_leds.set_armed(pager.mode == pager_core::Mode::Armed) {
