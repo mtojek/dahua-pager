@@ -1,8 +1,7 @@
 # Implementation plan
 
-Build the Dahua pager on macOS first, then port its shared Rust UI and alarm
-logic to the ESP32-S3 handheld. The LCD is 480 × 320; hardware details come
-from the [crd-esp32 project](https://github.com/mtojek/crd-esp32).
+The macOS app and the LOLIN S3 (ESP32-S3) pager are implemented. This file
+tracks remaining device validation and the agreed product behavior.
 
 ## Implemented
 
@@ -10,8 +9,10 @@ from the [crd-esp32 project](https://github.com/mtojek/crd-esp32).
   macOS audio.
 - Camera discovery from the NVR when entering Area Settings. Per-camera 32 × 20
   masks are saved in the local JSON config.
-- `SmartMotionHuman` Start filtering by intersection with the saved camera
-  mask. Motion events without a human rectangle do not create alarms.
+- On macOS, `SmartMotionHuman` Start events are filtered by intersection with
+  the saved camera mask. On ESP32, `SmartMotionHuman` and
+  `SmartMotionVehicle` Start events use the same filtering.
+- Motion events without an object rectangle do not create alarms.
 - Alarm view with an NVR snapshot and detection rectangle. Snapshot capture is
   asynchronous and is not guaranteed to show the exact detection frame.
 - ARMED, MUTED and DISARMED modes. ACK confirms alarms received so far; a new
@@ -27,38 +28,33 @@ from the [crd-esp32 project](https://github.com/mtojek/crd-esp32).
 - ESP32 Wi-Fi configuration is read from the local SD config. The Dahua HTTPS
   event transport, Digest authentication, multipart parsing, bounded event
   queue, heartbeat timeout and reconnect backoff are implemented.
-- Human detections are checked against saved camera masks. Alarm snapshots are
-  fetched asynchronously, stored with event history, and decoded at reduced
-  size for the LCD.
+- Human and vehicle detections are checked against saved camera masks. Alarm
+  snapshots are fetched asynchronously, stored with event history, and decoded
+  for progressive LCD rendering.
 - ESP32 history uses actual FAT capacity and keeps usage below 90%, pruning old
   snapshot records when needed. Config and history writes recover from
   interrupted replacement.
-- ESP32 alarm audio runs independently over I2S; schedule transitions use
-  Central European local time after SNTP or NVR time establishes a trusted
-  clock.
+- ESP32 alarm audio runs independently over I2S. The clock is initialized from
+  the NVR's HTTP Date response or event timestamps; SNTP is not used.
 
 Run the Mac app with `cargo run -p pager-macos`. It reads private
 `config.local.json`; see [README.md](README.md).
 
 ## Remaining work
 
-1. **Target build:** build the current `pager-esp32` code with the ESP-IDF
-   toolchain. Host tests, Clippy and formatting do not compile the standalone
-   ESP-IDF application.
-2. **Hardware end-to-end check:** verify NVR disconnect/reconnect, a real
+1. **Hardware end-to-end check:** verify NVR disconnect/reconnect, a real
    in-area human alarm, snapshot/history save and browsing, ACK/audio behavior,
    schedule transitions, and recovery after a power cycle on the LOLIN S3.
-3. **SD capacity edge case:** verify pruning and metadata retention on a nearly
+2. **SD capacity edge case:** verify pruning and metadata retention on a nearly
    full card, then confirm configuration and existing history remain intact.
 
-The Mac application and shared-crate test suites are host-verified. ESP32
-runtime behavior is not considered complete until the target build and device
-checks above pass. See [docs/esp32-port-plan.md](docs/esp32-port-plan.md) for
-the detailed sequence.
+The firmware has been built and exercised on hardware. These remaining checks
+are additional reliability validation, not unimplemented port tasks.
 
 ## Accepted behavior
 
-- Only accepted human detections inside a camera's saved mask create alarms.
+- Only accepted human or vehicle detections inside a camera's saved mask create
+  alarms.
 - ARMED sounds new alarms; MUTED records them silently; DISARMED ignores new
   detections. The repeating alarm lasts at most five minutes per episode.
 - ACK confirms all alarms received before the action and stops current sound.

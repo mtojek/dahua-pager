@@ -25,9 +25,6 @@ Rust decoder.
 The local clock is initialized from the NVR's HTTP Date header or event
 timestamps. Schedule transitions use Central European local time and wait until
 one of those trusted time sources has synchronized the clock.
-Hardware details and the implementation sequence are in
-[`docs/esp32-port-plan.md`](../../docs/esp32-port-plan.md).
-
 Copy [`../../config.example.json`](../../config.example.json) to the SD card
 root as `config.esp32.json`. Fill in the NVR settings and
 `esp32.wifi.ssid` / `esp32.wifi.password`; keep the completed file local and
@@ -69,9 +66,10 @@ Connect the ESP32-S3 over USB, then run from this directory:
 cargo espflash flash --target xtensa-esp32s3-espidf --monitor
 ```
 
-The serial monitor logs the LCD reset and initialization steps, confirms when
-the shared standby view is displayed, and reports uptime and free heap every
-10 seconds.
+The serial monitor reports startup, connection-state changes, accepted smart
+events, alarm and snapshot progress, input actions, and storage errors. The
+uptime and free-heap summary is printed once a minute; routine NVR heartbeats,
+ordinary motion events, raw joystick samples, and touch releases are omitted.
 The LCD wiring matches the known-working Arduino project: CS GPIO3, DC GPIO10,
 reset GPIO9, backlight GPIO14, MOSI GPIO11, and SCK GPIO12. The touch panel
 uses CS GPIO8, IRQ GPIO18, and MISO GPIO13 on the same SPI bus, with the bus

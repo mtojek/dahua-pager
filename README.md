@@ -1,7 +1,7 @@
 # Dahua Pager
 
-macOS pager for Dahua NVR alarms. Development starts on the Mac; an ESP32-S3
-firmware is in early bring-up.
+macOS pager for Dahua NVR alarms, with Rust firmware for the LOLIN S3
+(ESP32-S3).
 
 For ESP32-S3 setup, build and flash instructions, see
 [`apps/pager-esp32/README.md`](apps/pager-esp32/README.md).

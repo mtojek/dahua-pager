@@ -14,6 +14,7 @@ use esp_idf_svc::{
     sys::EspError,
 };
 use pager_core::Pager;
+use pager_core::Rectangle;
 use pager_ui::{
     AreaEditorVisualState, ConnectionStatus, Rgb565Tile, Ui, AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS,
     AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, AREA_ROWS, RENDER_TILE_HEIGHT, RENDER_TILE_PIXELS,
@@ -114,7 +115,6 @@ impl<'d> Lcd<'d> {
         if irq_high {
             if self.touch_irq_was_low {
                 self.touch_irq_was_low = false;
-                log::info!("[TOUCH] RELEASED");
             }
             self.last_touch_log = None;
             self.touch_invalid_sample_logged = false;
@@ -122,7 +122,7 @@ impl<'d> Lcd<'d> {
         }
 
         if !irq_high && !self.touch_irq_was_low {
-            log::info!("[TOUCH] IRQ=LOW; reading XPT2046");
+            log::debug!("[TOUCH] IRQ=LOW; reading XPT2046");
             self.touch_irq_was_low = true;
         }
 
@@ -288,6 +288,74 @@ impl<'d> Lcd<'d> {
         )
     }
 
+    /// Draw the alarm's detection box over a snapshot that was already
+    /// streamed to the LCD, without repainting the complete UI.
+    pub fn render_alarm_rectangle(
+        &mut self,
+        rectangle: Rectangle,
+        transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
+    ) -> Result<(), EspError> {
+        let image_left = 16_usize;
+        let image_top = 36_usize;
+        let left = image_left + usize::from(rectangle.left) * AREA_IMAGE_WIDTH as usize / 8192;
+        let top = image_top + usize::from(rectangle.top) * AREA_IMAGE_HEIGHT as usize / 8192;
+        let width = ((usize::from(rectangle.right.saturating_sub(rectangle.left))
+            * AREA_IMAGE_WIDTH as usize
+            / 8192)
+            .max(1))
+        .min(AREA_IMAGE_WIDTH as usize);
+        let height = ((usize::from(rectangle.bottom.saturating_sub(rectangle.top))
+            * AREA_IMAGE_HEIGHT as usize
+            / 8192)
+            .max(1))
+        .min(AREA_IMAGE_HEIGHT as usize);
+        let left = left.min(image_left + AREA_IMAGE_WIDTH as usize - width);
+        let top = top.min(image_top + AREA_IMAGE_HEIGHT as usize - height);
+        let stroke = 2_usize.min(width).min(height);
+        let red = Rgb565::new(31, 8, 4);
+
+        let horizontal = vec![red; width * stroke];
+        self.write_rgb565_rect(left, top, width, stroke, &horizontal, transfer_buffer)?;
+        self.write_rgb565_rect(
+            left,
+            top + height - stroke,
+            width,
+            stroke,
+            &horizontal,
+            transfer_buffer,
+        )?;
+
+        let vertical = vec![red; stroke * height];
+        self.write_rgb565_rect(left, top, stroke, height, &vertical, transfer_buffer)?;
+        self.write_rgb565_rect(
+            left + width - stroke,
+            top,
+            stroke,
+            height,
+            &vertical,
+            transfer_buffer,
+        )
+    }
+
+    /// Refresh the control legend without repainting an alarm snapshot.
+    pub fn render_button_legend(
+        &mut self,
+        ui: &Ui,
+        tile_buffer: &mut [Rgb565; RENDER_TILE_PIXELS],
+        transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
+    ) -> Result<(), EspError> {
+        let top = HEIGHT - RENDER_TILE_HEIGHT as usize;
+        {
+            let mut tile = Rgb565Tile::new(tile_buffer, top as u32)
+                .expect("bottom LCD tile geometry is fixed and validated");
+            match ui.render_button_legend_region(&mut tile) {
+                Ok(()) => {}
+                Err(never) => match never {},
+            }
+        }
+        self.write_rgb565_tile(top, tile_buffer, transfer_buffer)
+    }
+
     /// Render the shared UI through a bounded row buffer instead of a full frame buffer.
     pub fn render_ui(
         &mut self,
@@ -297,14 +365,23 @@ impl<'d> Lcd<'d> {
         time: &str,
         tile_buffer: &mut [Rgb565; RENDER_TILE_PIXELS],
         transfer_buffer: &mut [u8; SPI_TRANSFER_BUFFER_SIZE],
-    ) -> Result<(), EspError> {
+        mut interrupt: impl FnMut() -> bool,
+    ) -> Result<bool, EspError> {
         let started_at = std::time::Instant::now();
-        log::info!(
+        log::debug!(
             "[LCD] full redraw begin screen={:?} asleep={}",
             ui.screen,
             ui.is_asleep()
         );
         for row_start in (0..HEIGHT).step_by(RENDER_TILE_HEIGHT as usize) {
+            if interrupt() {
+                log::debug!(
+                    "[LCD] full redraw interrupted screen={:?} elapsed_ms={}",
+                    ui.screen,
+                    started_at.elapsed().as_millis()
+                );
+                return Ok(false);
+            }
             {
                 let mut tile = Rgb565Tile::new(tile_buffer, row_start as u32)
                     .expect("LCD tile geometry is fixed and validated");
@@ -335,7 +412,7 @@ impl<'d> Lcd<'d> {
             ui.is_asleep(),
             started_at.elapsed().as_millis()
         );
-        Ok(())
+        Ok(true)
     }
 
     fn initialize_panel(&mut self) -> Result<(), EspError> {

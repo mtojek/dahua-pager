@@ -1298,6 +1298,19 @@ impl Ui {
             Action::Acknowledge => "ACK",
         }
     }
+
+    /// Redraw only the bottom control legend after an action changes its label.
+    /// The band is cleared first so longer replacement captions leave no pixels
+    /// behind, while the snapshot area remains untouched.
+    pub fn render_button_legend_region<D: DrawTarget<Color = Rgb565>>(
+        &self,
+        display: &mut D,
+    ) -> Result<(), D::Error> {
+        Rectangle::new(Point::new(0, 288), Size::new(480, 32))
+            .into_styled(PrimitiveStyle::with_fill(BACKGROUND))
+            .draw(display)?;
+        render_button_legend(display, self)
+    }
 }
 
 fn render_button_legend<D: DrawTarget<Color = Rgb565>>(
@@ -1448,7 +1461,10 @@ fn render_alarm<D: DrawTarget<Color = Rgb565>>(
                 .draw(display)?;
             }
         }
-        if let Some(rect) = alarm.rectangle {
+        let rectangle = presentation
+            .filter(|presentation| !presentation.snapshot_loading)
+            .and(alarm.rectangle);
+        if let Some(rect) = rectangle {
             let x = |value: u16| 16 + (value as u32 * AREA_IMAGE_WIDTH / 8192) as i32;
             let y = |value: u16| 36 + (value as u32 * AREA_IMAGE_HEIGHT / 8192) as i32;
             Rectangle::new(
@@ -1997,6 +2013,49 @@ mod tests {
 
         ui.set_alarm_snapshot(sequence, Some(image.clone()));
         assert!(!ui.alarm_presentation(sequence).unwrap().snapshot_loading);
+    }
+
+    #[test]
+    fn alarm_detection_rectangle_waits_until_snapshot_decode_is_complete() {
+        use embedded_graphics::{mock_display::MockDisplay, prelude::Point};
+
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        let rectangle = pager_core::Rectangle {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 800,
+        };
+        pager.detect_with_rectangle(0, 10, Some(rectangle)).unwrap();
+        ui.sync_alarms(&pager);
+        let sequence = pager.alarms[0].sequence;
+        ui.set_alarm_snapshot_row(sequence, 3, &vec![Rgb565::WHITE; AREA_IMAGE_WIDTH as usize]);
+
+        let mut loading_display = MockDisplay::new();
+        loading_display.set_allow_overdraw(true);
+        loading_display.set_allow_out_of_bounds_drawing(true);
+        render_alarm(&mut loading_display, &ui, &pager.alarms[0]).unwrap();
+        assert_eq!(
+            loading_display.get_pixel(Point::new(16, 36)),
+            Some(Rgb565::BLACK)
+        );
+
+        let image = ui
+            .alarm_presentation(sequence)
+            .unwrap()
+            .image
+            .clone()
+            .unwrap();
+        ui.set_alarm_snapshot(sequence, Some(image));
+        let mut ready_display = MockDisplay::new();
+        ready_display.set_allow_overdraw(true);
+        ready_display.set_allow_out_of_bounds_drawing(true);
+        render_alarm(&mut ready_display, &ui, &pager.alarms[0]).unwrap();
+        assert_eq!(
+            ready_display.get_pixel(Point::new(16, 36)),
+            Some(Rgb565::new(31, 8, 4))
+        );
     }
 
     #[test]
@@ -2638,6 +2697,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings_canvas.0[308 * 480 + 418], Rgb565::new(28, 6, 5));
+    }
+
+    #[test]
+    fn button_legend_refresh_clears_only_its_bottom_band() {
+        let ui = Ui::default();
+        let mut pixels = vec![Rgb565::RED; RENDER_TILE_PIXELS];
+        {
+            let mut tile = Rgb565Tile::new(&mut pixels, 288).unwrap();
+            ui.render_button_legend_region(&mut tile).unwrap();
+        }
+
+        assert_eq!(pixels[0], BACKGROUND);
     }
 
     #[test]

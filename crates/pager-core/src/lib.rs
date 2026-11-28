@@ -4,6 +4,55 @@ pub const QUEUE_LIMIT: usize = 128;
 pub const ALARM_SAMPLE_RATE: u32 = 22_050;
 pub const ALARM_CYCLE_SECONDS: usize = 3;
 
+/// Converts sampled button levels into debounced state transitions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Debouncer {
+    debounce_ms: u64,
+    candidate_pressed: bool,
+    stable_pressed: bool,
+    candidate_since_ms: u64,
+}
+
+impl Debouncer {
+    pub fn new(initial_pressed: bool, debounce_ms: u64, now_ms: u64) -> Self {
+        Self {
+            debounce_ms,
+            candidate_pressed: initial_pressed,
+            stable_pressed: initial_pressed,
+            candidate_since_ms: now_ms,
+        }
+    }
+
+    /// Return the new stable state only when a debounced transition completes.
+    pub fn sample(&mut self, pressed: bool, now_ms: u64) -> Option<bool> {
+        if pressed != self.candidate_pressed {
+            self.candidate_pressed = pressed;
+            self.candidate_since_ms = now_ms;
+            return None;
+        }
+        if self.candidate_pressed != self.stable_pressed
+            && now_ms.saturating_sub(self.candidate_since_ms) >= self.debounce_ms
+        {
+            self.stable_pressed = self.candidate_pressed;
+            Some(self.stable_pressed)
+        } else {
+            None
+        }
+    }
+
+    pub fn candidate_pressed(&self) -> bool {
+        self.candidate_pressed
+    }
+
+    pub fn stable_pressed(&self) -> bool {
+        self.stable_pressed
+    }
+
+    pub fn candidate_since_ms(&self) -> u64 {
+        self.candidate_since_ms
+    }
+}
+
 /// Apply a bounded integer gain to a signed PCM sample without wrapping.
 pub fn amplify_alarm_sample(sample: i16, gain: u8) -> i16 {
     sample.saturating_mul(i16::from(gain))
@@ -249,6 +298,35 @@ mod tests {
         assert_eq!(amplify_alarm_sample(-10_000, 2), -20_000);
         assert_eq!(amplify_alarm_sample(20_000, 2), i16::MAX);
         assert_eq!(amplify_alarm_sample(-20_000, 2), i16::MIN);
+    }
+
+    #[test]
+    fn button_debouncer_accepts_stable_press_and_release_once() {
+        let mut button = Debouncer::new(false, 30, 0);
+        assert_eq!(button.sample(true, 10), None);
+        assert_eq!(button.sample(true, 25), None);
+        assert_eq!(button.sample(true, 40), Some(true));
+        assert_eq!(button.sample(true, 50), None);
+        assert_eq!(button.sample(false, 60), None);
+        assert_eq!(button.sample(false, 89), None);
+        assert_eq!(button.sample(false, 90), Some(false));
+        assert!(!button.stable_pressed());
+    }
+
+    #[test]
+    fn button_debouncer_discards_short_pulses_and_restarts_after_bounce() {
+        let mut button = Debouncer::new(false, 30, 0);
+        assert_eq!(button.sample(true, 5), None);
+        assert_eq!(button.sample(false, 20), None);
+        assert_eq!(button.sample(false, 50), None);
+        assert!(!button.stable_pressed());
+
+        assert_eq!(button.sample(true, 60), None);
+        assert_eq!(button.sample(true, 85), None);
+        assert_eq!(button.sample(false, 89), None);
+        assert_eq!(button.sample(true, 95), None);
+        assert_eq!(button.sample(true, 125), Some(true));
+        assert!(button.stable_pressed());
     }
 
     fn wifi_config(ssid: &str, password: &str) -> String {

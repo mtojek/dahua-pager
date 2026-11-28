@@ -15,5 +15,6 @@ Both are off by default.
 - On startup, when both transitions are enabled, the current mode is inferred
   from the time interval. The schedule uses the Mac's local timezone.
 
-The schedule is evaluated by the Mac app. The ESP32 port will reuse these
-settings and apply them using its local clock.
+The Mac and ESP32 apps evaluate the same schedule settings using the device's
+local clock. The ESP32 initializes its clock from the NVR's HTTP Date response
+or event timestamps; it does not require internet time service.

@@ -14,14 +14,17 @@ use pager_dahua::{
     Camera, CameraSettings, Config, DetectionKind, NvrConfig, ScheduleSettings, MAX_SNAPSHOT_BYTES,
 };
 use pager_ui::{
-    classify_joystick, resize_rgb565_le_block_row, Action, AreaCamera, ConnectionStatus,
-    HistoryEntry, JoystickRepeater, Rgb565BlockGeometry, TouchEffect, TouchEvent, TouchGesture,
-    TouchTracker, Ui, AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH,
-    RENDER_TILE_PIXELS,
+    classify_joystick, Action, AreaCamera, ConnectionStatus, HistoryEntry, JoystickRepeater,
+    Rgb565AreaResizer, TouchEffect, TouchEvent, TouchGesture, TouchTracker, Ui,
+    AREA_CELL_BUFFER_PIXELS, AREA_COLUMNS, AREA_IMAGE_HEIGHT, AREA_IMAGE_WIDTH, RENDER_TILE_PIXELS,
 };
 use std::{
-    collections::HashMap,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        Arc,
+    },
     thread,
 };
 
@@ -61,6 +64,7 @@ struct JpegBlockSink {
     source_width: usize,
     source_height: usize,
     next_target_row: usize,
+    resizer: Option<Rgb565AreaResizer>,
     image: Vec<Rgb565>,
     callback_error: Option<String>,
     started_at: std::time::Instant,
@@ -106,6 +110,17 @@ unsafe extern "C" fn jpeg_block_ready(
         if sink.source_width == 0 && sink.source_height == 0 {
             sink.source_width = usize::from(width);
             sink.source_height = usize::from(height);
+            sink.resizer = Rgb565AreaResizer::new(
+                sink.source_width,
+                sink.source_height,
+                AREA_IMAGE_WIDTH as usize,
+                AREA_IMAGE_HEIGHT as usize,
+            );
+            if sink.resizer.is_none() {
+                sink.callback_error =
+                    Some("JPEG dimensions cannot be downsampled to the LCD".to_owned());
+                return false;
+            }
         }
         let row_bytes = usize::from(width).saturating_mul(2);
         if usize::from(width) != sink.source_width
@@ -118,39 +133,21 @@ unsafe extern "C" fn jpeg_block_ready(
         }
         let block_height = length / row_bytes;
         let block_top = usize::from(y);
-        let block_bottom = block_top.saturating_add(block_height);
         let target_width = AREA_IMAGE_WIDTH as usize;
-        let target_height = AREA_IMAGE_HEIGHT as usize;
+        let Some(completed_rows) = sink
+            .resizer
+            .as_mut()
+            .and_then(|resizer| resizer.push_block(block, block_top, block_height))
+        else {
+            sink.callback_error = Some("JPEG RGB565 block resampling failed".to_owned());
+            return false;
+        };
 
-        while sink.next_target_row < target_height {
-            let target_y = sink.next_target_row;
-            let source_y = target_y * sink.source_height / target_height;
-            if source_y >= block_bottom {
-                break;
+        for (target_y, output_row) in completed_rows {
+            if output_row.len() != AREA_IMAGE_WIDTH as usize {
+                sink.callback_error = Some("JPEG resampler returned an invalid row".to_owned());
+                return false;
             }
-            sink.next_target_row += 1;
-            if source_y < block_top {
-                continue;
-            }
-
-            let output_row = match resize_rgb565_le_block_row(
-                block,
-                Rgb565BlockGeometry {
-                    source_width: sink.source_width,
-                    source_height: sink.source_height,
-                    block_y: block_top,
-                    block_height,
-                    target_width,
-                    target_height,
-                    target_y,
-                },
-            ) {
-                Some(row) if row.len() == target_width => row,
-                _ => {
-                    sink.callback_error = Some("JPEG RGB565 block resampling failed".to_owned());
-                    return false;
-                }
-            };
             let image_offset = target_y * target_width;
             sink.image[image_offset..image_offset + target_width].copy_from_slice(&output_row);
             if sink
@@ -166,6 +163,7 @@ unsafe extern "C" fn jpeg_block_ready(
                 sink.callback_error = Some("snapshot preview receiver disconnected".to_owned());
                 return false;
             }
+            sink.next_target_row = target_y + 1;
         }
         true
     }));
@@ -252,7 +250,7 @@ fn main() {
             return;
         }
     };
-    let mut buttons = match inputs::create_buttons(
+    let buttons = match inputs::create_buttons(
         peripherals.pins.gpio4,
         peripherals.pins.gpio7,
         peripherals.pins.gpio15,
@@ -265,7 +263,7 @@ fn main() {
             return;
         }
     };
-    log::info!("[INPUT] buttons use 30 ms debounce; joystick axes use 12-bit ADC1 reads");
+    log::info!("[INPUT] joystick axes use 12-bit ADC1 reads");
 
     let alarm_audio = match audio::AlarmAudio::new(
         peripherals.i2s0,
@@ -274,10 +272,32 @@ fn main() {
         peripherals.pins.gpio45,
         peripherals.pins.gpio21,
     ) {
-        Ok(audio) => Some(audio),
+        Ok(audio) => Some(Arc::new(audio)),
         Err(error) => {
             log::error!("[AUDIO] alarm audio initialization failed: {error}");
             None
+        }
+    };
+
+    let acknowledge_available = Arc::new(AtomicBool::new(false));
+    let acknowledge_pending = Arc::new(AtomicBool::new(false));
+    let pending_button_count = Arc::new(AtomicUsize::new(0));
+    let audio_for_buttons = alarm_audio.clone();
+    let button_events = match inputs::spawn_button_scanner(
+        buttons,
+        Arc::clone(&acknowledge_available),
+        Arc::clone(&acknowledge_pending),
+        Arc::clone(&pending_button_count),
+        move || {
+            if let Some(audio) = &audio_for_buttons {
+                audio.set_sounding(false);
+            }
+        },
+    ) {
+        Ok(events) => events,
+        Err(error) => {
+            log::error!("[INPUT] button scanner could not start: {error}");
+            return;
         }
     };
 
@@ -410,6 +430,7 @@ fn main() {
         "--:--",
         &mut tile_buffer,
         &mut transfer_buffer,
+        || false,
     ) {
         log::error!("[LCD] shared pager UI render failed: {error}");
         return;
@@ -481,62 +502,77 @@ fn main() {
 
     let started_at = std::time::Instant::now();
     let mut last_heartbeat = started_at;
-    let mut last_axis_log = started_at;
     let mut last_axis_read = started_at;
     let mut joystick_repeater = JoystickRepeater::default();
     let mut touch_tracker = TouchTracker::default();
     let mut touch_gesture = TouchGesture::default();
+    let mut pending_button_events = VecDeque::<inputs::ButtonPress>::new();
     let mut seen_event_ids = std::collections::VecDeque::<(u32, DetectionKind, u64)>::new();
-    let mut last_x = match joystick_x.read_raw() {
+    let center_x = match joystick_x.read_raw() {
         Ok(value) => value,
         Err(error) => {
             log::error!("[JOYSTICK] initial X read failed: {error}");
             return;
         }
     };
-    let mut last_y = match joystick_y.read_raw() {
+    let center_y = match joystick_y.read_raw() {
         Ok(value) => value,
         Err(error) => {
             log::error!("[JOYSTICK] initial Y read failed: {error}");
             return;
         }
     };
-    let joystick_center = (last_x, last_y);
-    log::info!("[JOYSTICK] initial raw ADC values x={last_x} y={last_y}; move stick to test");
+    let joystick_center = (center_x, center_y);
 
+    let mut redraw_pending = false;
     loop {
         let now_ms = started_at.elapsed().as_millis() as u64;
         pager.tick(now_ms);
-        let mut redraw = connection_status != previous_connection_status;
+        let mut redraw =
+            std::mem::take(&mut redraw_pending) || connection_status != previous_connection_status;
+        let mut redraw_button_legend = false;
         previous_connection_status = connection_status;
 
-        // Keep ACK and wake input responsive while NVR, SD, and snapshot work
-        // is being serviced later in the loop.
-        if ui.screen == pager_ui::Screen::Alarm {
-            for (button_index, button) in buttons.iter_mut().enumerate().skip(1) {
-                if button.poll() {
-                    if let Some(action) = ui.press_action_button(button_index - 1, &mut pager) {
-                        log::info!(
-                            "[INPUT] BTN{} action={action:?}; screen=Alarm->{:?}",
-                            button_index,
-                            ui.screen
-                        );
-                        if action == Action::Acknowledge {
-                            if let Some(audio) = &alarm_audio {
-                                audio.set_sounding(false);
-                            }
-                            previous_sounding = false;
-                            log::info!("[ALARM] acknowledged all alarms received so far");
-                        }
-                        redraw = true;
-                    }
-                    break;
+        while let Ok(button_press) = button_events.try_recv() {
+            if !button_press.acknowledged_alarm {
+                pending_button_events.push_back(button_press);
+                continue;
+            }
+
+            log::info!(
+                "[INPUT] urgent ACK event received dispatch_delay_ms={}",
+                button_press.accepted_at.elapsed().as_millis()
+            );
+            if ui.press_action_button(2, &mut pager) == Some(Action::Acknowledge) {
+                if let Some(audio) = &alarm_audio {
+                    audio.set_sounding(false);
                 }
+                acknowledge_pending.store(false, Ordering::Release);
+                acknowledge_available.store(false, Ordering::Release);
+                previous_sounding = false;
+                pending_button_count.fetch_sub(1, Ordering::AcqRel);
+                redraw_button_legend = true;
+                log::info!("[INPUT] BTN3 action=Acknowledge; applied before NVR event dispatch");
+                log::info!("[ALARM] acknowledged all alarms received so far");
+            } else {
+                log::warn!(
+                    "[INPUT] ACK latch no longer matches UI screen={:?}; deferring button event",
+                    ui.screen
+                );
+                acknowledge_pending.store(false, Ordering::Release);
+                pending_button_events.push_back(button_press);
             }
         }
 
         if let Some(receiver) = &alarm_snapshot_rows {
             for _ in 0..8 {
+                if !pending_button_events.is_empty() {
+                    break;
+                }
+                if let Ok(button_press) = button_events.try_recv() {
+                    pending_button_events.push_back(button_press);
+                    break;
+                }
                 match receiver.try_recv() {
                     Ok(update) => {
                         if let SnapshotOwner::Alarm(sequence) = update.owner {
@@ -573,6 +609,13 @@ fn main() {
 
         if let Some(receiver) = &area_snapshot_rows {
             for _ in 0..8 {
+                if !pending_button_events.is_empty() {
+                    break;
+                }
+                if let Ok(button_press) = button_events.try_recv() {
+                    pending_button_events.push_back(button_press);
+                    break;
+                }
                 match receiver.try_recv() {
                     Ok(update) => {
                         if let SnapshotOwner::Area(channel) = update.owner {
@@ -610,6 +653,13 @@ fn main() {
 
         if let Some(receiver) = &history_snapshot_rows {
             for _ in 0..8 {
+                if !pending_button_events.is_empty() {
+                    break;
+                }
+                if let Ok(button_press) = button_events.try_recv() {
+                    pending_button_events.push_back(button_press);
+                    break;
+                }
                 match receiver.try_recv() {
                     Ok(update) => {
                         if let SnapshotOwner::History(history_id) = update.owner {
@@ -758,15 +808,21 @@ fn main() {
                         log::warn!("[NVR] cumulative dropped messages={total}");
                     }
                     nvr::NvrUpdate::Message(pager_dahua::Message::Heartbeat) => {
-                        log::info!("[NVR] heartbeat received")
+                        // Frequent heartbeats are omitted; state transitions
+                        // carry the useful liveness signal.
                     }
                     nvr::NvrUpdate::Message(pager_dahua::Message::Event(event)) => {
-                        log::info!(
-                            "[NVR] event code={} action={} channel={}",
-                            event.code,
-                            event.action,
-                            event.channel
-                        );
+                        if matches!(
+                            event.code.as_str(),
+                            "SmartMotionHuman" | "SmartMotionVehicle"
+                        ) {
+                            log::info!(
+                                "[NVR] smart event code={} action={} channel={}",
+                                event.code,
+                                event.action,
+                                event.channel
+                            );
+                        }
                         // The NVR's event timestamps are also a clock source when
                         // the device has no internet access. Do this for
                         // ordinary motion events too; waiting for a valid object
@@ -839,9 +895,15 @@ fn main() {
                             Some(rectangle),
                         ) {
                             ui.sync_alarms(&pager);
+                            acknowledge_available.store(
+                                ui.physical_actions()[2] == Some(Action::Acknowledge)
+                                    && !acknowledge_pending.load(Ordering::Acquire),
+                                Ordering::Release,
+                            );
                             ui.set_alarm_timestamp(sequence, timestamp.clone());
                             ui.set_alarm_description(sequence, kind.label());
-                            let sounding = pager.sounding();
+                            let sounding =
+                                pager.sounding() && !acknowledge_pending.load(Ordering::Acquire);
                             if sounding != previous_sounding {
                                 if let Some(audio) = &alarm_audio {
                                     audio.set_sounding(sounding);
@@ -954,6 +1016,11 @@ fn main() {
                     pager.detect_with_rectangle(channel, now_ms, Some(rectangle))
                 {
                     ui.sync_alarms(&pager);
+                    acknowledge_available.store(
+                        ui.physical_actions()[2] == Some(Action::Acknowledge)
+                            && !acknowledge_pending.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
                     ui.set_alarm_timestamp(sequence, timestamp.clone());
                     let camera_name = ui
                         .cameras()
@@ -1140,6 +1207,29 @@ fn main() {
             loop {
                 match receiver.try_recv() {
                     Ok((sequence, Ok((image, jpeg)))) => {
+                        ui.set_alarm_snapshot(sequence, Some(image));
+                        if ui.screen == pager_ui::Screen::Alarm
+                            && !ui.is_asleep()
+                            && pager
+                                .alarms
+                                .get(pager.selected)
+                                .is_some_and(|alarm| alarm.sequence == sequence)
+                        {
+                            if let Some(rectangle) = pager
+                                .alarms
+                                .get(pager.selected)
+                                .and_then(|alarm| alarm.rectangle)
+                            {
+                                if let Err(error) =
+                                    display.render_alarm_rectangle(rectangle, &mut transfer_buffer)
+                                {
+                                    log::error!("[LCD] alarm rectangle draw failed: {error}");
+                                    return;
+                                }
+                                log::info!("[LCD] alarm rectangle drawn after streamed snapshot");
+                            }
+                        }
+                        log::info!("[SNAPSHOT] alarm image decoded sequence={sequence}");
                         if let Some((history_id, timestamp_ms)) =
                             alarm_history_ids.get(&sequence).copied()
                         {
@@ -1214,9 +1304,6 @@ fn main() {
                                 }
                             }
                         }
-                        ui.set_alarm_snapshot(sequence, Some(image));
-                        log::info!("[SNAPSHOT] alarm image decoded sequence={sequence}");
-                        redraw = true;
                     }
                     Ok((sequence, Err(error))) => {
                         if let Some((history_id, _)) = alarm_history_ids.remove(&sequence) {
@@ -1226,7 +1313,11 @@ fn main() {
                         log::error!(
                             "[SNAPSHOT] alarm download failed sequence={sequence}: {error}"
                         );
-                        redraw = true;
+                        redraw |= ui.screen == pager_ui::Screen::Alarm
+                            && pager
+                                .alarms
+                                .get(pager.selected)
+                                .is_some_and(|alarm| alarm.sequence == sequence);
                     }
                     Err(TryRecvError::Disconnected) => {
                         log::error!("[SNAPSHOT] alarm download worker stopped unexpectedly");
@@ -1287,7 +1378,10 @@ fn main() {
                                     log::error!("[HISTORY] snapshot could not be saved: {error}");
                                 }
                             }
-                            redraw = true;
+                            redraw |= ui.screen == pager_ui::Screen::History
+                                && ui
+                                    .selected_history_entry()
+                                    .is_some_and(|entry| entry.id == history_id);
                         }
                     }
                     Err(TryRecvError::Disconnected) => {
@@ -1301,7 +1395,7 @@ fn main() {
             }
         }
 
-        let sounding = pager.sounding();
+        let sounding = pager.sounding() && !acknowledge_pending.load(Ordering::Acquire);
         if sounding != previous_sounding {
             if let Some(audio) = &alarm_audio {
                 audio.set_sounding(sounding);
@@ -1455,86 +1549,111 @@ fn main() {
         let area_editor_before_input = ui.area_editor_visual_state();
         let full_redraw_pending_before_input = redraw;
 
-        for (button_index, button) in buttons.iter_mut().enumerate() {
-            if button.poll() {
-                if button_index == 0 {
-                    let was_asleep = ui.is_asleep();
-                    if was_asleep && ui.press_joystick() {
-                        log::info!("[INPUT] joystick press=wake; screen={:?}", ui.screen);
-                        redraw = true;
-                    } else if let Some(action) = ui.press_joystick_select(&mut pager) {
-                        log::info!("[INPUT] joystick action={action:?}; screen={:?}", ui.screen);
-                        redraw = true;
-                        if matches!(action, Action::OpenSelectedSetting | Action::OpenAreas)
-                            && ui.screen == pager_ui::Screen::AreaCameras
+        while let Some(button_press) = pending_button_events
+            .pop_front()
+            .or_else(|| button_events.try_recv().ok())
+        {
+            let button_index = button_press.index;
+            log::info!(
+                "[INPUT] queued button press index={} ack_latched={} dispatch_delay_ms={}",
+                button_index,
+                button_press.acknowledged_alarm,
+                button_press.accepted_at.elapsed().as_millis()
+            );
+            if button_index == 0 {
+                let was_asleep = ui.is_asleep();
+                if was_asleep && ui.press_joystick() {
+                    log::info!("[INPUT] joystick press=wake; screen={:?}", ui.screen);
+                    redraw = true;
+                } else if let Some(action) = ui.press_joystick_select(&mut pager) {
+                    log::info!("[INPUT] joystick action={action:?}; screen={:?}", ui.screen);
+                    redraw = true;
+                    if matches!(action, Action::OpenSelectedSetting | Action::OpenAreas)
+                        && ui.screen == pager_ui::Screen::AreaCameras
+                    {
+                        camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
+                    }
+                    if action == Action::SelectAreaCamera {
+                        if let Some((result, rows)) = begin_area_snapshot(&mut ui, config.as_ref())
                         {
-                            camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
+                            area_snapshot = Some(result);
+                            area_snapshot_rows = Some(rows);
                         }
-                        if action == Action::SelectAreaCamera {
-                            if let Some((result, rows)) =
-                                begin_area_snapshot(&mut ui, config.as_ref())
-                            {
-                                area_snapshot = Some(result);
-                                area_snapshot_rows = Some(rows);
-                            }
+                    }
+                } else if ui.press_joystick() {
+                    log::info!(
+                        "[INPUT] joystick press=toggle area cell; screen={:?}",
+                        ui.screen
+                    );
+                    redraw = true;
+                }
+            } else {
+                let physical_index = button_index - 1;
+                let previous_screen = ui.screen;
+                let previous_asleep = ui.is_asleep();
+                if let Some(action) = ui.press_action_button(physical_index, &mut pager) {
+                    log::info!(
+                        "[INPUT] BTN{} action={action:?}; screen={previous_screen:?}->{:?}; asleep={previous_asleep}->{}",
+                        physical_index + 1,
+                        ui.screen,
+                        ui.is_asleep()
+                    );
+                    if action == Action::Acknowledge {
+                        redraw_button_legend = true;
+                        if let Some(audio) = &alarm_audio {
+                            audio.set_sounding(false);
                         }
-                    } else if ui.press_joystick() {
-                        log::info!(
-                            "[INPUT] joystick press=toggle area cell; screen={:?}",
-                            ui.screen
+                        acknowledge_pending.store(false, Ordering::Release);
+                        previous_sounding = false;
+                        log::info!("[ALARM] acknowledged all alarms received so far");
+                    } else {
+                        redraw = true;
+                    }
+                    if action == Action::SaveSchedule {
+                        persist_schedule(
+                            &mut ui,
+                            &mut config,
+                            storage.as_ref(),
+                            &mut status_leds,
+                            &mut pager,
                         );
                         redraw = true;
                     }
-                } else {
-                    let physical_index = button_index - 1;
-                    let previous_screen = ui.screen;
-                    let previous_asleep = ui.is_asleep();
-                    if let Some(action) = ui.press_action_button(physical_index, &mut pager) {
-                        log::info!(
-                            "[INPUT] BTN{} action={action:?}; screen={previous_screen:?}->{:?}; asleep={previous_asleep}->{}",
-                            physical_index + 1,
-                            ui.screen,
-                            ui.is_asleep()
-                        );
+                    if action == Action::SaveAreas {
+                        persist_areas(&mut ui, &mut config, storage.as_ref(), &mut status_leds);
                         redraw = true;
-                        if action == Action::SaveSchedule {
-                            persist_schedule(
-                                &mut ui,
-                                &mut config,
-                                storage.as_ref(),
-                                &mut status_leds,
-                                &mut pager,
-                            );
-                            redraw = true;
-                        }
-                        if action == Action::SaveAreas {
-                            persist_areas(&mut ui, &mut config, storage.as_ref(), &mut status_leds);
-                            redraw = true;
-                        }
-                        if matches!(action, Action::OpenSelectedSetting | Action::OpenAreas)
-                            && ui.screen == pager_ui::Screen::AreaCameras
+                    }
+                    if matches!(action, Action::OpenSelectedSetting | Action::OpenAreas)
+                        && ui.screen == pager_ui::Screen::AreaCameras
+                    {
+                        camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
+                        redraw = true;
+                    }
+                    if action == Action::SelectAreaCamera {
+                        if let Some((result, rows)) = begin_area_snapshot(&mut ui, config.as_ref())
                         {
-                            camera_refresh = begin_camera_refresh(&mut ui, config.as_ref());
-                            redraw = true;
+                            area_snapshot = Some(result);
+                            area_snapshot_rows = Some(rows);
                         }
-                        if action == Action::SelectAreaCamera {
-                            if let Some((result, rows)) =
-                                begin_area_snapshot(&mut ui, config.as_ref())
-                            {
-                                area_snapshot = Some(result);
-                                area_snapshot_rows = Some(rows);
-                            }
-                        }
-                    } else {
-                        log::info!(
-                            "[INPUT] BTN{} has no action on screen={:?}",
-                            physical_index + 1,
-                            ui.screen
-                        );
                     }
                 }
             }
+            if button_press.acknowledged_alarm {
+                acknowledge_pending.store(false, Ordering::Release);
+            }
+            acknowledge_available.store(
+                ui.physical_actions()[2] == Some(Action::Acknowledge)
+                    && !acknowledge_pending.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            pending_button_count.fetch_sub(1, Ordering::AcqRel);
         }
+
+        acknowledge_available.store(
+            ui.physical_actions()[2] == Some(Action::Acknowledge)
+                && !acknowledge_pending.load(Ordering::Acquire),
+            Ordering::Release,
+        );
 
         match display.poll_touch() {
             Ok(position) => {
@@ -1609,14 +1728,6 @@ fn main() {
                 }
             }
 
-            if last_axis_log.elapsed() >= std::time::Duration::from_millis(100) {
-                if current_x.abs_diff(last_x) >= 80 || current_y.abs_diff(last_y) >= 80 {
-                    log::info!("[JOYSTICK] raw ADC x={current_x} y={current_y}");
-                    last_x = current_x;
-                    last_y = current_y;
-                }
-                last_axis_log = std::time::Instant::now();
-            }
             last_axis_read = std::time::Instant::now();
         }
 
@@ -1651,20 +1762,35 @@ fn main() {
 
         if redraw {
             let time = clock::display_time();
-            if let Err(error) = display.render_ui(
+            match display.render_ui(
                 &ui,
                 &pager,
                 connection_status,
                 &time,
                 &mut tile_buffer,
                 &mut transfer_buffer,
+                || {
+                    acknowledge_pending.load(Ordering::Acquire)
+                        || pending_button_count.load(Ordering::Acquire) > 0
+                },
             ) {
-                log::error!("[LCD] redraw failed: {error}");
+                Ok(true) => {}
+                Ok(false) => redraw_pending = true,
+                Err(error) => {
+                    log::error!("[LCD] redraw failed: {error}");
+                    return;
+                }
+            }
+        } else if redraw_button_legend {
+            if let Err(error) =
+                display.render_button_legend(&ui, &mut tile_buffer, &mut transfer_buffer)
+            {
+                log::error!("[LCD] button legend refresh failed: {error}");
                 return;
             }
         }
 
-        if last_heartbeat.elapsed() >= std::time::Duration::from_secs(10) {
+        if last_heartbeat.elapsed() >= std::time::Duration::from_secs(60) {
             let uptime = started_at.elapsed().as_secs();
             let free_heap = unsafe { esp_idf_svc::sys::esp_get_free_heap_size() };
             log::info!(
@@ -2039,6 +2165,7 @@ fn decode_snapshot_in_blocks(
         source_width: 0,
         source_height: 0,
         next_target_row: 0,
+        resizer: None,
         image: vec![Rgb565::BLACK; (AREA_IMAGE_WIDTH * AREA_IMAGE_HEIGHT) as usize],
         callback_error: None,
         started_at: std::time::Instant::now(),
@@ -2069,7 +2196,14 @@ fn decode_snapshot_in_blocks(
             "Espressif block JPEG decoder error {decoder_result}"
         ));
     }
-    if image_width == 0 || image_height == 0 || sink.next_target_row != AREA_IMAGE_HEIGHT as usize {
+    if image_width == 0
+        || image_height == 0
+        || sink.next_target_row != AREA_IMAGE_HEIGHT as usize
+        || !sink
+            .resizer
+            .as_ref()
+            .is_some_and(Rgb565AreaResizer::is_complete)
+    {
         return Err(format!(
             "block JPEG decoder returned incomplete geometry {image_width}x{image_height} rows={}",
             sink.next_target_row
