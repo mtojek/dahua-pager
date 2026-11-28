@@ -2,7 +2,8 @@
 
 This is the ESP-IDF Rust firmware for the LOLIN S3. At startup, it briefly
 tests the red and green status LEDs at 5% PWM brightness, then keeps red on
-while ARMED and lights green during SD file reads and writes. It initializes
+while ARMED and lights green during SD file reads and writes. The onboard RGB
+LED on GPIO38 stays softly green while the firmware is running. It initializes
 the ILI9488 480x320 LCD and renders the shared pager UI using a bounded row
 buffer. The four action buttons and joystick navigate the UI. Touch taps open
 Settings and camera rows, and a touch drag paints the area mask after its

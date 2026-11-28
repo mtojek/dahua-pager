@@ -216,6 +216,13 @@ fn main() {
         log::error!("[LED] failed to set initial armed status: {error}");
         return;
     }
+    let _system_led = match leds::SystemLed::new(peripherals.pins.gpio38) {
+        Ok(system_led) => Some(system_led),
+        Err(error) => {
+            log::warn!("[LED] built-in RGB status LED unavailable: {error}");
+            None
+        }
+    };
 
     let adc = match esp_idf_svc::hal::adc::oneshot::AdcDriver::new(peripherals.adc1) {
         Ok(adc) => adc,

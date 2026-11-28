@@ -23,6 +23,7 @@ tracks remaining device validation and the agreed product behavior.
 - The Mac device preview shows two status LEDs between the red button and LCD:
   red is on while ARMED; green indicates local file reads and writes. The
   ESP32 firmware drives the physical LEDs and holds green on during SD activity.
+  Its onboard RGB LED stays softly green while the firmware is running.
 - ESP32-S3 firmware renders the shared 480 × 320 UI and handles the physical
   buttons, joystick, touch input, LCD sleep and wake.
 - ESP32 Wi-Fi configuration is read from the local SD config. The Dahua HTTPS

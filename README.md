@@ -26,6 +26,8 @@ Keep `config.local.json` private; it is ignored by Git.
 - Accepts `SmartMotionHuman` and `SmartMotionVehicle` Start events only when
   the detected rectangle intersects that camera's saved mask. Other motion
   events do not trigger alarms.
+- In MUTED, records detections in History without sound or an alarm screen;
+  DISARMED ignores them.
 - Shows the NVR snapshot and detected rectangle on the Alarm screen. The still
   is requested after detection and may not be from the exact detection instant.
 - Records accepted alarms and JPEG snapshots in local History. The main screen
