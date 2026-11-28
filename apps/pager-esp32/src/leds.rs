@@ -16,7 +16,7 @@ use std::time::Duration;
 
 const LED_BRIGHTNESS_PERCENT: u32 = 5;
 const SYSTEM_LED_RESOLUTION: Hertz = Hertz(10_000_000);
-const SYSTEM_LED_COLOR_GRB: [u8; 3] = [6, 0, 0];
+const SYSTEM_LED_COLOR_GRB: [u8; 3] = [1, 0, 0];
 
 pub struct StatusLeds<'d> {
     red: LedcDriver<'d>,
