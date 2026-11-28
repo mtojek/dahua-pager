@@ -13,9 +13,11 @@ ARMED → MUTED → DISARMED. An alarm wakes a sleeping display.
 
 ## Alarm
 
-Shows the NVR snapshot with the detected rectangle. The image is requested
-after detection, so it may not be the exact frame that caused the event. ACK
-acknowledges all alarms received so far; the screen stays open until Back.
+Shows the NVR snapshot with the detected rectangle for new alarms in ARMED
+mode. In MUTED, detections are recorded without sound or opening this screen.
+The image is requested after detection, so it may not be the exact frame that
+caused the event. ACK acknowledges all alarms received so far; the screen stays
+open until Back.
 
 ## History
 

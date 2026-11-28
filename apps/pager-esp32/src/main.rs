@@ -918,12 +918,19 @@ fn main() {
                                 );
                                 previous_sounding = sounding;
                             }
-                            log::info!(
-                                "[ALARM] created from {} Start sequence={sequence} channel={} mode={:?}",
-                                kind.label(),
-                                event.channel + 1,
-                                pager.mode
-                            );
+                            if pager.mode == pager_core::Mode::Muted {
+                                log::info!(
+                                    "[DETECTION] {} recorded silently in MUTED sequence={sequence} channel={}",
+                                    kind.label(),
+                                    event.channel + 1
+                                );
+                            } else {
+                                log::info!(
+                                    "[ALARM] created from {} Start sequence={sequence} channel={} mode=Armed",
+                                    kind.label(),
+                                    event.channel + 1
+                                );
+                            }
                             redraw = true;
                             let camera_name = ui
                                 .cameras()
@@ -1082,7 +1089,15 @@ fn main() {
                         log::error!("[SNAPSHOT] demo alarm queue full or unavailable");
                     }
                     redraw = true;
-                    log::info!("[ALARM] demo alarm created sequence={sequence} channel={channel}");
+                    if pager.mode == pager_core::Mode::Muted {
+                        log::info!(
+                            "[DEMO] synthetic detection recorded silently in MUTED sequence={sequence} channel={channel}"
+                        );
+                    } else {
+                        log::info!(
+                            "[ALARM] demo alarm created sequence={sequence} channel={channel}"
+                        );
+                    }
                 } else {
                     log::warn!(
                         "[DEMO] synthetic alarm was rejected in mode {:?}",

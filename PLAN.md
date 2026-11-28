@@ -55,8 +55,9 @@ are additional reliability validation, not unimplemented port tasks.
 
 - Only accepted human or vehicle detections inside a camera's saved mask create
   alarms.
-- ARMED sounds new alarms; MUTED records them silently; DISARMED ignores new
-  detections. The repeating alarm lasts at most five minutes per episode.
+- ARMED sounds and displays new alarms; MUTED records detections in history
+  without sound or an alarm screen; DISARMED ignores new detections. The
+  repeating alarm lasts at most five minutes per episode.
 - ACK confirms all alarms received before the action and stops current sound.
   It does not change the mode or clear history.
 - After 60 seconds without user activity, the ESP32 display sleeps using the

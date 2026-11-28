@@ -204,6 +204,8 @@ impl Pager {
         let _ = self.detect_with_rectangle(camera, now, None);
     }
 
+    /// Record an accepted detection. Returns its ID in ARMED and MUTED modes;
+    /// only ARMED detections enter the active alarm queue.
     pub fn detect_with_rectangle(
         &mut self,
         camera: u8,
@@ -214,14 +216,20 @@ impl Pager {
         if self.mode == Mode::Disarmed || camera >= 6 {
             return None;
         }
-        if self.alarms.len() == QUEUE_LIMIT {
+        let sound_requested = self.mode == Mode::Armed;
+        if sound_requested && self.alarms.len() == QUEUE_LIMIT {
             self.overflow += 1;
             return None;
         }
         self.sequence += 1;
-        let sound_requested = self.mode == Mode::Armed;
+        let sequence = self.sequence;
+        if !sound_requested {
+            // MUTED detections get an ID for history/snapshot handling but do
+            // not enter the active alarm queue or trigger a visual alert.
+            return Some(sequence);
+        }
         self.alarms.push(Alarm {
-            sequence: self.sequence,
+            sequence,
             camera,
             started_ms: now,
             rectangle,
@@ -231,7 +239,7 @@ impl Pager {
         if sound_requested && self.audio_start.is_none() {
             self.audio_start = Some(now);
         }
-        Some(self.sequence)
+        Some(sequence)
     }
 
     pub fn tick(&mut self, now: u64) {
@@ -465,15 +473,16 @@ mod tests {
         p.set_mode(Mode::Muted);
         p.detect(1, 1);
         assert!(!p.sounding());
-        assert_eq!(p.alarms.len(), 2);
+        assert_eq!(p.alarms.len(), 1);
         p.set_mode(Mode::Armed);
         assert!(!p.sounding());
         p.detect(2, 2);
         assert!(p.sounding());
+        assert_eq!(p.alarms.len(), 2);
         p.set_mode(Mode::Disarmed);
         p.detect(3, 3);
         assert!(!p.sounding());
-        assert_eq!(p.alarms.len(), 3);
+        assert_eq!(p.alarms.len(), 2);
     }
     #[test]
     fn navigation_and_closing_preserve_arrival_order() {
@@ -531,7 +540,26 @@ mod tests {
         p.detect(1, 10);
         assert_eq!(p.mode, Mode::Muted);
         assert!(!p.sounding());
-        assert!(p.alarms[0].acknowledged);
-        assert!(!p.alarms[1].acknowledged);
+        assert!(p.alarms.is_empty());
+    }
+
+    #[test]
+    fn muted_detections_get_history_ids_without_entering_the_alarm_queue() {
+        let mut p = Pager::default();
+        p.set_mode(Mode::Muted);
+
+        let sequence = p.detect_with_rectangle(2, 10, None).unwrap();
+
+        assert_eq!(sequence, 1);
+        assert!(p.alarms.is_empty());
+        assert!(!p.sounding());
+
+        p.set_mode(Mode::Armed);
+        let next_sequence = p.detect_with_rectangle(3, 20, None).unwrap();
+        assert_eq!(next_sequence, 2);
+        assert_eq!(p.alarms.len(), 1);
+        assert_eq!(p.alarms[0].sequence, next_sequence);
+        assert!(!p.alarms[0].acknowledged);
+        assert!(p.sounding());
     }
 }

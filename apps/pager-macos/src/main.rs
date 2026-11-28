@@ -978,9 +978,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ui.set_alarm_snapshot(sequence, None);
                     }
                     log(
-                        "ALARM",
+                        if pager.mode == Mode::Muted {
+                            "DETECTION"
+                        } else {
+                            "ALARM"
+                        },
                         format!(
-                            "created {} sequence={sequence} channel={} acknowledged=no mode={:?}",
+                            "{} detection recorded sequence={sequence} channel={} mode={:?}",
                             kind.label(),
                             event.channel,
                             pager.mode
@@ -1044,9 +1048,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ui.set_alarm_snapshot(sequence, None);
                     }
                     log(
-                        "ALARM",
+                        if pager.mode == Mode::Muted {
+                            "DEMO"
+                        } else {
+                            "ALARM"
+                        },
                         format!(
-                            "demo alarm created sequence={sequence} channel={camera} mode={:?}",
+                            "demo detection recorded sequence={sequence} channel={camera} mode={:?}",
                             pager.mode
                         ),
                     );

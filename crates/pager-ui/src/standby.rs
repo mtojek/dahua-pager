@@ -1984,6 +1984,28 @@ mod tests {
     }
 
     #[test]
+    fn muted_detection_is_silent_and_never_opens_alarm_screen_later() {
+        let mut ui = Ui::default();
+        let mut pager = Pager::default();
+        pager.set_mode(Mode::Muted);
+        let sequence = pager.detect_with_rectangle(0, 10, None).unwrap();
+
+        ui.sync_alarms(&pager);
+        assert_eq!(ui.screen, Screen::Standby);
+        assert!(pager.alarms.is_empty());
+        assert!(!pager.sounding());
+        assert!(ui.alarm_presentation(sequence).is_none());
+
+        pager.set_mode(Mode::Armed);
+        ui.sync_alarms(&pager);
+        assert_eq!(ui.screen, Screen::Standby);
+
+        pager.detect_with_rectangle(1, 20, None);
+        ui.sync_alarms(&pager);
+        assert_eq!(ui.screen, Screen::Alarm);
+    }
+
+    #[test]
     fn alarm_presentation_keeps_the_detection_type_for_the_alarm_header() {
         let mut ui = Ui::default();
         let mut pager = Pager::default();
